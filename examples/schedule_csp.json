@@ -1,0 +1,82 @@
+{
+  "title": "5-TASK EXACT DEPENDENCY SCHEDULE (CSP)",
+  "kind": "csp",
+  "formula": null,
+  "lhs": null,
+  "rhs": null,
+  "premises": [],
+  "conclusion": null,
+  "csp": {
+    "variables": [
+      {
+        "name": "Physics",
+        "domain": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      },
+      {
+        "name": "Math",
+        "domain": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      },
+      {
+        "name": "Rust",
+        "domain": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      },
+      {
+        "name": "Audio",
+        "domain": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      },
+      {
+        "name": "CAD",
+        "domain": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      }
+    ],
+    "all_different": [
+      [
+        "Physics",
+        "Math",
+        "Rust",
+        "Audio",
+        "CAD"
+      ]
+    ],
+    "constraints": [
+      "Math == 1",
+      "Math < Physics",
+      "Physics + 1 == Audio",
+      "Rust > Audio",
+      "CAD == 2"
+    ],
+    "max_solutions": 10
+  },
+  "datalog": null,
+  "graph": null
+}

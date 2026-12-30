@@ -1,0 +1,6 @@
+/target
+/renders
+*.png
+!docs/assets/*.png
+*.DS_Store
+Thumbs.db

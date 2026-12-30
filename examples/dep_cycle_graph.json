@@ -1,0 +1,50 @@
+{
+  "title": "MODULE DEPENDENCY DEADLOCK DETECTOR (GRAPH)",
+  "kind": "graph",
+  "formula": null,
+  "lhs": null,
+  "rhs": null,
+  "premises": [],
+  "conclusion": null,
+  "csp": null,
+  "datalog": null,
+  "graph": {
+    "nodes": [
+      "Core",
+      "Auth",
+      "Canvas",
+      "Audio",
+      "LabUI"
+    ],
+    "edges": [
+      {
+        "from": "LabUI",
+        "to": "Canvas",
+        "weight": 2.0
+      },
+      {
+        "from": "LabUI",
+        "to": "Audio",
+        "weight": 3.0
+      },
+      {
+        "from": "Canvas",
+        "to": "Auth",
+        "weight": 1.0
+      },
+      {
+        "from": "Auth",
+        "to": "Core",
+        "weight": 1.0
+      },
+      {
+        "from": "Core",
+        "to": "Canvas",
+        "weight": 4.0
+      }
+    ],
+    "directed": true,
+    "start": null,
+    "end": null
+  }
+}

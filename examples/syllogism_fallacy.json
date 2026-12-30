@@ -1,0 +1,17 @@
+{
+  "title": "DEDUCTIVE SYLLOGISM & HIDDEN FALLACY PROOF",
+  "kind": "entails",
+  "formula": null,
+  "lhs": null,
+  "rhs": null,
+  "premises": [
+    "verified -> deploys",
+    "deploys -> passes_ci",
+    "hotfix -> passes_ci",
+    "passes_ci"
+  ],
+  "conclusion": "verified",
+  "csp": null,
+  "datalog": null,
+  "graph": null
+}

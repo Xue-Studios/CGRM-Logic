@@ -1,0 +1,25 @@
+{
+  "title": "RBAC TRANSITIVE PERMISSION PROOF (DATALOG)",
+  "kind": "deduce",
+  "formula": null,
+  "lhs": null,
+  "rhs": null,
+  "premises": [],
+  "conclusion": null,
+  "csp": null,
+  "datalog": {
+    "facts": [
+      "member(alice, research_lead)",
+      "inherits(research_lead, ml_engineer)",
+      "inherits(ml_engineer, gpu_runner)",
+      "perm(gpu_runner, launch_a100)"
+    ],
+    "rules": [
+      "has_role(U, R) :- member(U, R)",
+      "has_role(U, R2) :- has_role(U, R1), inherits(R1, R2)",
+      "can(U, P) :- has_role(U, R), perm(R, P)"
+    ],
+    "query": "can(alice, ?)"
+  },
+  "graph": null
+}

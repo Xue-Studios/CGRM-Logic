@@ -1,0 +1,12 @@
+{
+  "title": "CODE AUTH REFACTOR EQUIVALENCE AUDIT",
+  "kind": "equivalent",
+  "formula": null,
+  "lhs": "!(is_admin && !is_banned) && (has_token || is_owner)",
+  "rhs": "(!is_admin || is_banned) && has_token",
+  "premises": [],
+  "conclusion": null,
+  "csp": null,
+  "datalog": null,
+  "graph": null
+}
