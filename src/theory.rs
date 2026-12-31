@@ -11,15 +11,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::prop::{collect_vars, parse_formula, solve_sat, Formula, SatStatus};
+use crate::prop::{collect_vars, join_all, parse_formula, solve_sat, Formula, SatStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NamedStatement {
     pub id: String,
     pub statement: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TheorySpec {
     pub axioms: Vec<NamedStatement>,
     #[serde(default)]
@@ -58,15 +60,10 @@ pub struct TheoryResult {
 }
 
 fn conjoin(formulas: &[Formula]) -> Formula {
-    let mut iter = formulas.iter();
-    let Some(first) = iter.next() else {
+    if formulas.is_empty() {
         return Formula::Const(true);
-    };
-    let mut acc = first.clone();
-    for f in iter {
-        acc = Formula::And(Box::new(acc), Box::new(f.clone()));
     }
-    acc
+    join_all(formulas.to_vec(), Formula::And)
 }
 
 fn vars_of(formulas: &[Formula]) -> Vec<String> {
@@ -80,7 +77,9 @@ fn vars_of(formulas: &[Formula]) -> Vec<String> {
 /// Deletion-based Minimal Unsatisfiable Subset (MUS) extractor.
 /// Given an unsatisfiable list of `(id, formula)`, removes every non-essential axiom
 /// until removing ANY remaining axiom makes the subset satisfiable.
-fn extract_mus(items: &[(String, Formula)]) -> Vec<String> {
+/// The flag is false when a check ran out of budget, so the core may not be minimal.
+fn extract_mus(items: &[(String, Formula)]) -> (Vec<String>, bool) {
+    let mut minimal = true;
     let mut active: Vec<bool> = vec![true; items.len()];
     for i in 0..items.len() {
         active[i] = false;
@@ -97,17 +96,19 @@ fn extract_mus(items: &[(String, Formula)]) -> Vec<String> {
         let vars = vars_of(&subset);
         let conj = conjoin(&subset);
         let (st, _) = solve_sat(&conj, &vars);
+        minimal &= !matches!(st, SatStatus::UnknownTimeout);
         if !matches!(st, SatStatus::Unsat) {
             // Removing item i broke unsatisfiability (or timed out) -> item i is essential!
             active[i] = true;
         }
     }
-    items
+    let core = items
         .iter()
         .enumerate()
         .filter(|(idx, _)| active[*idx])
         .map(|(_, (id, _))| id.clone())
-        .collect()
+        .collect();
+    (core, minimal)
 }
 
 pub fn verify_theory(spec: &TheorySpec) -> Result<TheoryResult, String> {
@@ -136,7 +137,7 @@ pub fn verify_theory(spec: &TheorySpec) -> Result<TheoryResult, String> {
     let (cons_status, _) = solve_sat(&ax_conj, &ax_vars);
     match cons_status {
         SatStatus::Unsat => {
-            let mus = extract_mus(&parsed_axioms);
+            let (mus, minimal) = extract_mus(&parsed_axioms);
             return Ok(TheoryResult {
                 verdict: "INCONSISTENT_AXIOMS".into(),
                 is_proved: false,
@@ -149,7 +150,8 @@ pub fn verify_theory(spec: &TheorySpec) -> Result<TheoryResult, String> {
                 redundant_axioms: Vec::new(),
                 steps: Vec::new(),
                 summary: format!(
-                    "Axiom set is CONTRADICTORY (UNSAT). Minimal Unsatisfiable Core (MUS): [{}].",
+                    "Axiom set is CONTRADICTORY (UNSAT). {}: [{}].",
+                    if minimal { "Minimal Unsatisfiable Core (MUS)" } else { "Unsatisfiable core (NOT proved minimal, work limit reached)" },
                     mus.join(", ")
                 ),
             });

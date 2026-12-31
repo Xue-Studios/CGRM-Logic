@@ -8,12 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CspVarSpec {
     pub name: String,
     pub domain: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CspSpec {
     pub variables: Vec<CspVarSpec>,
     #[serde(default)]
@@ -73,8 +75,15 @@ fn split_cmp(raw: &str) -> Result<(&str, CmpOp, &str), String> {
     Err(format!("Constraint '{raw}' missing comparison operator (==, !=, <, <=, >, >=)."))
 }
 
+/// Tokens allowed on one side of a constraint. It also bounds the recursion of
+/// the parser and the evaluator, which would otherwise overflow the stack.
+const MAX_CONSTRAINT_TOKENS: usize = 512;
+
 fn parse_arith(src: &str, vmap: &BTreeMap<String, usize>, used: &mut BTreeSet<usize>) -> Result<ArithExpr, String> {
     let toks = lex_arith(src)?;
+    if toks.len() > MAX_CONSTRAINT_TOKENS {
+        return Err(format!("A CSP constraint is too long (over {MAX_CONSTRAINT_TOKENS} symbols on one side). Split it."));
+    }
     let mut pos = 0usize;
     let e = parse_add(&toks, &mut pos, vmap, used)?;
     if pos < toks.len() {
@@ -109,7 +118,8 @@ fn lex_arith(src: &str) -> Result<Vec<String>, String> {
             out.push(c.to_string());
             i += 1;
         } else {
-            return Err(format!("Unsupported char '{c}' in CSP constraint '{src}'."));
+            let c = src[i..].chars().next().unwrap_or('?');
+            return Err(format!("Unsupported character '{c}' in CSP constraint '{src}'. Names use a-z, A-Z, 0-9 and _; operators are + - * and abs(...)."));
         }
     }
     Ok(out)
@@ -170,8 +180,11 @@ fn parse_atom(toks: &[String], pos: &mut usize, vmap: &BTreeMap<String, usize>, 
         *pos += 1;
         return Ok(ArithExpr::Abs(Box::new(e)));
     }
-    if let Ok(n) = t.parse::<i64>() {
-        return Ok(ArithExpr::Num(n));
+    if t.starts_with(|c: char| c.is_ascii_digit()) {
+        return t
+            .parse::<i64>()
+            .map(ArithExpr::Num)
+            .map_err(|_| format!("Number '{t}' is too large for a CSP constraint."));
     }
     if let Some(&vid) = vmap.get(&t) {
         used.insert(vid);
@@ -180,31 +193,127 @@ fn parse_atom(toks: &[String], pos: &mut usize, vmap: &BTreeMap<String, usize>, 
     Err(format!("Unknown CSP variable '{t}'."))
 }
 
-fn eval_arith(e: &ArithExpr, assign: &[Option<i64>]) -> i64 {
-    match e {
-        ArithExpr::Num(n) => *n,
-        ArithExpr::Var(id) => assign[*id].unwrap(),
-        ArithExpr::Neg(a) => -eval_arith(a, assign),
-        ArithExpr::Abs(a) => eval_arith(a, assign).abs(),
-        ArithExpr::Add(a, b) => eval_arith(a, assign).saturating_add(eval_arith(b, assign)),
-        ArithExpr::Sub(a, b) => eval_arith(a, assign).saturating_sub(eval_arith(b, assign)),
-        ArithExpr::Mul(a, b) => eval_arith(a, assign).saturating_mul(eval_arith(b, assign)),
-    }
+/// Exact value, or `None` when it does not fit in 128 bits. Rounding to the largest
+/// integer instead would make two different huge numbers compare as equal.
+fn eval_arith(e: &ArithExpr, assign: &[Option<i64>]) -> Option<i128> {
+    Some(match e {
+        ArithExpr::Num(n) => i128::from(*n),
+        ArithExpr::Var(id) => i128::from(assign[*id]?),
+        ArithExpr::Neg(a) => eval_arith(a, assign)?.checked_neg()?,
+        ArithExpr::Abs(a) => eval_arith(a, assign)?.checked_abs()?,
+        ArithExpr::Add(a, b) => eval_arith(a, assign)?.checked_add(eval_arith(b, assign)?)?,
+        ArithExpr::Sub(a, b) => eval_arith(a, assign)?.checked_sub(eval_arith(b, assign)?)?,
+        ArithExpr::Mul(a, b) => eval_arith(a, assign)?.checked_mul(eval_arith(b, assign)?)?,
+    })
 }
 
-fn check_constraint(c: &CompiledConstraint, assign: &[Option<i64>]) -> bool {
+/// `None` when the constraint overflows, `Some(true)` while a variable is still free.
+fn check_constraint(c: &CompiledConstraint, assign: &[Option<i64>]) -> Option<bool> {
     if !c.vars_used.iter().all(|&id| assign[id].is_some()) {
-        return true; // not yet fully assigned
+        return Some(true); // not yet fully assigned
     }
-    let l = eval_arith(&c.lhs, assign);
-    let r = eval_arith(&c.rhs, assign);
-    match c.op {
+    let l = eval_arith(&c.lhs, assign)?;
+    let r = eval_arith(&c.rhs, assign)?;
+    Some(match c.op {
         CmpOp::Eq => l == r,
         CmpOp::Ne => l != r,
         CmpOp::Lt => l < r,
         CmpOp::Le => l <= r,
         CmpOp::Gt => l > r,
         CmpOp::Ge => l >= r,
+    })
+}
+
+/// Search state. The limits count work, not seconds, so the same request always
+/// gets the same answer on every machine.
+struct Search<'a> {
+    spec: &'a CspSpec,
+    domains: &'a [Vec<i64>],
+    constraints: &'a [CompiledConstraint],
+    assign: Vec<Option<i64>>,
+    solutions: Vec<BTreeMap<String, i64>>,
+    wanted: usize,
+    nodes: usize,
+    checks: usize,
+    timed_out: bool,
+    overflow: bool,
+}
+
+const MAX_CSP_NODES: usize = 300_000;
+const MAX_CSP_CHECKS: usize = 60_000_000;
+
+impl Search<'_> {
+    fn stop(&self) -> bool {
+        self.solutions.len() >= self.wanted || self.timed_out || self.overflow
+    }
+
+    fn consistent(&mut self) -> bool {
+        for c in self.constraints {
+            self.checks += 1;
+            match check_constraint(c, &self.assign) {
+                Some(true) => {}
+                Some(false) => return false,
+                None => {
+                    self.overflow = true;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn backtrack(&mut self) {
+        if self.stop() {
+            return;
+        }
+        if self.nodes >= MAX_CSP_NODES || self.checks >= MAX_CSP_CHECKS {
+            self.timed_out = true;
+            return;
+        }
+        self.nodes += 1;
+
+        // MRV: pick unassigned variable with fewest currently consistent values
+        let domains = self.domains;
+        let mut best: Option<(usize, Vec<i64>)> = None;
+        for (v, domain) in domains.iter().enumerate() {
+            if self.assign[v].is_some() {
+                continue;
+            }
+            let mut valid = Vec::new();
+            for &val in domain {
+                self.assign[v] = Some(val);
+                if self.consistent() {
+                    valid.push(val);
+                }
+            }
+            self.assign[v] = None;
+            if self.overflow || valid.is_empty() {
+                return; // dead end
+            }
+            if best.as_ref().is_none_or(|(_, vals)| valid.len() < vals.len()) {
+                let single = valid.len() == 1;
+                best = Some((v, valid));
+                if single {
+                    break;
+                }
+            }
+        }
+
+        let Some((v, vals)) = best else {
+            let names = self.spec.variables.iter().map(|vs| vs.name.clone());
+            let sol = names.zip(self.assign.iter().map(|a| a.unwrap_or_default())).collect();
+            self.solutions.push(sol);
+            return;
+        };
+
+        for val in vals {
+            self.assign[v] = Some(val);
+            self.backtrack();
+            if self.stop() {
+                break;
+            }
+        }
+        self.assign[v] = None;
     }
 }
 
@@ -230,8 +339,12 @@ pub fn solve_csp(spec: &CspSpec) -> Result<CspResult, String> {
         if v.domain.is_empty() || v.domain.len() > 64 {
             return Err(format!("Variable '{}' domain must have 1..64 integer values.", v.name));
         }
-        vmap.insert(v.name.clone(), idx);
-        domains.push(v.domain.clone());
+        if vmap.insert(v.name.clone(), idx).is_some() {
+            return Err(format!("Variable '{}' appears twice. Give each variable once.", v.name));
+        }
+        // A repeated value would count the same solution more than once.
+        let mut seen = BTreeSet::new();
+        domains.push(v.domain.iter().copied().filter(|x| seen.insert(*x)).collect());
     }
 
     let mut compiled = Vec::new();
@@ -267,99 +380,47 @@ pub fn solve_csp(spec: &CspSpec) -> Result<CspResult, String> {
     }
 
     let max_sols = spec.max_solutions.clamp(1, 64);
-    let mut assign = vec![None; spec.variables.len()];
-    let mut solutions: Vec<BTreeMap<String, i64>> = Vec::new();
-    let mut nodes = 0usize;
-    let mut timed_out = false;
-    const MAX_CSP_NODES: usize = 300_000;
-
-    fn backtrack(
-        spec: &CspSpec,
-        domains: &[Vec<i64>],
-        constraints: &[CompiledConstraint],
-        assign: &mut [Option<i64>],
-        solutions: &mut Vec<BTreeMap<String, i64>>,
-        max_sols: usize,
-        nodes: &mut usize,
-        timed_out: &mut bool,
-    ) {
-        if solutions.len() >= max_sols {
-            return;
-        }
-        if *nodes >= MAX_CSP_NODES {
-            *timed_out = true;
-            return;
-        }
-        *nodes += 1;
-
-        // MRV: pick unassigned variable with fewest currently consistent values
-        let mut best_var = None;
-        let mut best_vals: Vec<i64> = Vec::new();
-        for v in 0..assign.len() {
-            if assign[v].is_some() {
-                continue;
-            }
-            let mut valid = Vec::new();
-            for &val in &domains[v] {
-                assign[v] = Some(val);
-                if constraints.iter().all(|c| check_constraint(c, assign)) {
-                    valid.push(val);
-                }
-            }
-            assign[v] = None;
-            if valid.is_empty() {
-                return; // dead end
-            }
-            if best_var.is_none() || valid.len() < best_vals.len() {
-                best_var = Some(v);
-                best_vals = valid;
-                if best_vals.len() == 1 {
-                    break;
-                }
-            }
-        }
-
-        let Some(v) = best_var else {
-            let mut sol = BTreeMap::new();
-            for (i, vs) in spec.variables.iter().enumerate() {
-                sol.insert(vs.name.clone(), assign[i].unwrap());
-            }
-            solutions.push(sol);
-            return;
-        };
-
-        for val in best_vals {
-            assign[v] = Some(val);
-            backtrack(spec, domains, constraints, assign, solutions, max_sols, nodes, timed_out);
-            if solutions.len() >= max_sols || *timed_out {
-                break;
-            }
-        }
-        assign[v] = None;
+    // Two solutions are needed to know that one of them is not the only one.
+    let mut search = Search {
+        spec,
+        domains: &domains,
+        constraints: &compiled,
+        assign: vec![None; spec.variables.len()],
+        solutions: Vec::new(),
+        wanted: max_sols.max(2),
+        nodes: 0,
+        checks: 0,
+        timed_out: false,
+        overflow: false,
+    };
+    search.backtrack();
+    if search.overflow {
+        return Err("A CSP constraint gives a number that is too large to compute exactly. Use smaller values.".into());
     }
-
-    backtrack(spec, &domains, &compiled, &mut assign, &mut solutions, max_sols, &mut nodes, &mut timed_out);
+    let Search { mut solutions, nodes, timed_out, .. } = search;
 
     let (verdict, is_proved, summary) = if solutions.is_empty() && timed_out {
         (
             "UNKNOWN (TIMEOUT)",
             false,
-            format!("CSP search hit {MAX_CSP_NODES} node budget without finding a solution (result UNKNOWN, NOT proved UNSAT)."),
+            "CSP search reached its work limit without finding a solution (result UNKNOWN, NOT proved UNSAT).".into(),
         )
     } else if solutions.len() == 1 && timed_out {
         (
             "SAT (UNPROVED_UNIQUENESS)",
             true,
-            format!("Found 1 valid solution, but hit {MAX_CSP_NODES} node budget before proving uniqueness."),
+            "Found 1 valid solution, but the search reached its work limit before proving uniqueness.".into(),
         )
     } else {
         match solutions.len() {
             0 => ("UNSAT", false, "No assignment satisfies all constraints (PROVED IMPOSSIBLE / UNSAT).".into()),
             1 => ("UNIQUE_SOLUTION", true, format!("Exact UNIQUE solution proved in {nodes} search nodes.")),
-            n => ("SAT", true, format!("Found {n} valid solutions (capped at {max_sols}) in {nodes} search nodes.")),
+            n if n < max_sols && !timed_out => ("SAT", true, format!("There are exactly {n} valid solutions ({nodes} search nodes).")),
+            n => ("SAT", true, format!("Found {} valid solutions in {nodes} search nodes, and there may be more. The solution is NOT unique.", n.min(max_sols))),
         }
     };
 
+    solutions.truncate(max_sols);
     Ok(CspResult {
         verdict: verdict.into(),
         is_proved,

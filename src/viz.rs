@@ -291,7 +291,7 @@ pub fn render_proof_sheet_png(spec: &LogicSpec, report: &LogicReport) -> Result<
                 }
             } else {
                 draw_text(&mut img, 70, cy, "ZERO COUNTEREXAMPLES EXIST (100% PROVED)", 2, [110, 231, 183]);
-                draw_text(&mut img, 70, cy + 30, &format!("DPLL STEPS: {} | TOTAL STATES: {}", p.dpll_steps, p.total_rows), 2, [148, 163, 184]);
+                draw_text(&mut img, 70, cy + 30, &format!("DPLL STEPS: {} | TOTAL STATES: {}", p.dpll_steps, p.total_rows.map_or("OVER 2^63".into(), |n| n.to_string())), 2, [148, 163, 184]);
             }
 
             // Right card: Color-Coded Truth Table Matrix
@@ -301,7 +301,10 @@ pub fn render_proof_sheet_png(spec: &LogicSpec, report: &LogicReport) -> Result<
                 &mut img,
                 792,
                 134,
-                &format!("EXACT TRUTH MATRIX ({}/{} SATISFYING)", p.satisfying_rows, p.total_rows),
+                &match (p.satisfying_rows, p.total_rows) {
+                    (Some(sat), Some(all)) => format!("EXACT TRUTH MATRIX ({sat}/{all} SATISFYING)"),
+                    _ => "TRUTH MATRIX NOT SHOWN (OVER 6 VARIABLES)".into(),
+                },
                 2,
                 [56, 189, 248],
             );

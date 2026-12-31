@@ -24,6 +24,7 @@ use crate::theory::{verify_theory, NamedStatement, TheoryResult, TheorySpec};
 pub use crate::viz::render_proof_sheet_png;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LogicSpec {
     #[serde(default = "def_title")]
     pub title: String,
@@ -108,7 +109,8 @@ Choose the EXACT `kind` that matches the user's task:
 9. Imperative program verification with integer/bool variables, if/else, while, requires/ensures (`kind: "hoare"`):
    {"title":"<SHORT_TITLE>","kind":"hoare","hoare":{"inputs":[{"name":"<X>","min":0,"max":20}],"requires":["<PRECOND>"],"program":"<SAFE_CODE_ENDING_IN_RETURN>","ensures":["<POSTCOND_USING_result_AND_old_X>"]}}
 
-Boolean operators: !, &&, ||, ^ (XOR), ->, <->.
+Boolean operators, tightest first, as in code: !, == and !=, ^ (XOR), &&, ||, ->, <->. Use parentheses when in doubt.
+Datalog: names in lower case (ana), variables in capitals (X, Y), ? for the unknown in the query. No negation, no 'or': write one rule per case.
 CSP operators: ==, !=, <, <=, >, >=, +, -, *, abs(...).
 Hoare statements: let v = expr; v = expr; if (c) { ... } else { ... } while (c) { ... } assert(c); return expr; (functions: abs, min, max)."#;
 

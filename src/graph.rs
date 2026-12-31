@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EdgeSpec {
     pub from: String,
     pub to: String,
@@ -17,6 +18,7 @@ pub struct EdgeSpec {
 fn def_weight() -> f64 { 1.0 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GraphSpec {
     pub nodes: Vec<String>,
     pub edges: Vec<EdgeSpec>,
@@ -65,13 +67,21 @@ impl PartialOrd for State {
     }
 }
 
+/// Drops the noise of adding decimals (0.1 + 0.2) and keeps 12 significant digits.
+/// Rounding to a fixed number of decimals turned short distances into 0.
+fn tidy(d: f64) -> f64 {
+    format!("{d:.11e}").parse().unwrap_or(d)
+}
+
 pub fn analyze_graph(spec: &GraphSpec) -> Result<GraphResult, String> {
     if spec.nodes.is_empty() || spec.nodes.len() > 128 {
         return Err("Graph supports 1..128 nodes.".into());
     }
     let mut id_map = BTreeMap::new();
     for (i, n) in spec.nodes.iter().enumerate() {
-        id_map.insert(n.clone(), i);
+        if id_map.insert(n.clone(), i).is_some() {
+            return Err(format!("Node '{n}' appears twice. Give each node once."));
+        }
     }
     let n = spec.nodes.len();
     let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
@@ -157,6 +167,10 @@ pub fn analyze_graph(spec: &GraphSpec) -> Result<GraphResult, String> {
         }
     }
 
+    if spec.start.is_some() != spec.end.is_some() {
+        return Err("A shortest path needs both 'start' and 'end'.".into());
+    }
+
     // Exact Dijkstra shortest path when start & end are specified
     let mut sp_opt = None;
     let mut sd_opt = None;
@@ -196,21 +210,25 @@ pub fn analyze_graph(spec: &GraphSpec) -> Result<GraphResult, String> {
             }
             path.reverse();
             sp_opt = Some(path);
-            sd_opt = Some((dist[t] * 1000.0).round() / 1000.0);
+            sd_opt = Some(tidy(dist[t]));
         }
     }
 
-    let (verdict, is_proved, summary) = if let Some(ref cyc) = cycle_opt {
-        (
-            "CYCLE_DETECTED".into(),
-            false,
-            format!("Dependency deadlock / cycle detected: {}", cyc.join(" -> ")),
-        )
-    } else if let (Some(ref sp), Some(d)) = (&sp_opt, sd_opt) {
+    // The verdict answers the question that was asked: with `start` and `end` it is
+    // the path, and a cycle found on the way stays in `cycle_detected`.
+    let (verdict, is_proved, summary) = if let (Some(ref sp), Some(d)) = (&sp_opt, sd_opt) {
         (
             "SHORTEST_PATH".into(),
             true,
             format!("Exact shortest path ({d}): {}", sp.join(" -> ")),
+        )
+    } else if let (Some(s), Some(e)) = (&spec.start, &spec.end) {
+        ("NO_PATH".into(), false, format!("There is no path from '{s}' to '{e}'."))
+    } else if let Some(ref cyc) = cycle_opt {
+        (
+            "CYCLE_DETECTED".into(),
+            false,
+            format!("Dependency deadlock / cycle detected: {}", cyc.join(" -> ")),
         )
     } else if is_dag {
         (
@@ -219,7 +237,7 @@ pub fn analyze_graph(spec: &GraphSpec) -> Result<GraphResult, String> {
             format!("Valid DAG (0 cycles). Topological order: {}", topo_opt.as_ref().unwrap().join(" -> ")),
         )
     } else {
-        ("ANALYZED".into(), true, "Graph analyzed.".into())
+        ("ANALYZED".into(), true, "Undirected graph read. Cycles are only searched for in directed graphs; give 'start' and 'end' for a shortest path.".into())
     };
 
     Ok(GraphResult {
