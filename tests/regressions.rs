@@ -228,3 +228,63 @@ fn random_csp_agrees_with_trying_everything() {
         assert_eq!(verdict(&json), want, "{json}");
     }
 }
+
+#[test]
+fn every_answer_has_one_status() {
+    use cgrm_logic::Status::{self, *};
+    let graph = |edges: &str, extra: &str| {
+        format!(r#"{{"kind":"graph","graph":{{"nodes":["a","b","c"],"edges":[{edges}]{extra}}}}}"#)
+    };
+    let theory = |axioms: &str, goals: &str| {
+        let list = |s: &str| s.split(',').filter(|f| !f.is_empty()).enumerate().map(|(i, f)| format!(r#"{{"id":"S{i}","statement":"{f}"}}"#)).collect::<Vec<_>>().join(",");
+        format!(r#"{{"kind":"theory","theory":{{"axioms":[{}],"theorems":[{}]}}}}"#, list(axioms), list(goals))
+    };
+    let csp = |domain: &str, rule: &str| {
+        format!(r#"{{"kind":"csp","csp":{{"variables":[{{"name":"A","domain":[{domain}]}}],"constraints":["{rule}"]}}}}"#)
+    };
+    let (x, ab) = (r#"{"name":"x","min":0,"max":9}"#, r#"{"from":"a","to":"b"}"#);
+    let ba = r#"{"from":"a","to":"b"},{"from":"b","to":"a"}"#;
+    let to = |n: &str| format!(r#","start":"a","end":"{n}""#);
+    let cases: Vec<(String, &str, Status)> = vec![
+        (r#"{"kind":"sat","formula":"p"}"#.into(), "SAT", Yes),
+        (r#"{"kind":"sat","formula":"p && !p"}"#.into(), "UNSAT", No),
+        (r#"{"kind":"tautology","formula":"p || !p"}"#.into(), "PROVED", Yes),
+        (r#"{"kind":"tautology","formula":"p"}"#.into(), "REFUTED", No),
+        (r#"{"kind":"equivalent","lhs":"p","rhs":"!!p"}"#.into(), "EQUIVALENT", Yes),
+        (r#"{"kind":"equivalent","lhs":"p","rhs":"q"}"#.into(), "NOT_EQUIVALENT", No),
+        (r#"{"kind":"entails","premises":["p"],"conclusion":"p"}"#.into(), "VALID", Yes),
+        (r#"{"kind":"entails","premises":["p"],"conclusion":"q"}"#.into(), "INVALID", No),
+        (r#"{"kind":"entails","premises":["p","!p"],"conclusion":"q"}"#.into(), "VACUOUS_EXPLOSION", Contradictory),
+        (csp("1,2", "A > 0"), "SAT", Yes),
+        (csp("1,2", "A > 1"), "UNIQUE_SOLUTION", Yes),
+        (csp("1,2", "A > 2"), "UNSAT", No),
+        (deduce(&["p(a)"], &[], "p(a)"), "PROVED", Yes),
+        (deduce(&["p(a)"], &[], "p(b)"), "NOT_DERIVED", No),
+        (graph(ab, ""), "ACYCLIC_DAG", Yes),
+        (graph(ba, ""), "CYCLE_DETECTED", No),
+        (graph(ab, &to("b")), "SHORTEST_PATH", Yes),
+        (graph(ab, &to("c")), "NO_PATH", No),
+        (graph(ab, r#","directed":false"#), "ANALYZED", Undecided),
+        (theory("p", "p"), "THEORY_VERIFIED", Yes),
+        (theory("p", "q"), "THEOREM_REFUTED", No),
+        (theory("p,!p", "q"), "INCONSISTENT_AXIOMS", Contradictory),
+        (program(x, "", "return x;", "result == x"), "VERIFIED", Yes),
+        (program(x, "", "return x;", "result > x"), "BUG_FOUND", No),
+        (program(x, r#""x > 9""#, "return x;", "result == x"), "VACUOUS_PRECONDITION", Contradictory),
+        (program(x, "", "let i = 0; while (i < 500) { i = i + 1; } return i;", "result == 500"), "UNKNOWN_LOOP_LIMIT", Undecided),
+    ];
+    for (json, verdict, status) in cases {
+        let r = ask(&json).unwrap_or_else(|e| panic!("{json}\n{e}"));
+        assert!(r.verdict.starts_with(verdict), "{json}\ngave {}", r.verdict);
+        assert_eq!(r.status, status, "{json}\ngave {}", r.verdict);
+    }
+    let sent = serde_json::to_value(ask(r#"{"kind":"sat","formula":"p && !p"}"#).unwrap()).unwrap();
+    assert_eq!(sent["status"], "no");
+}
+
+#[test]
+fn a_theory_with_nothing_to_prove_does_not_say_verified() {
+    let r = ask(r#"{"kind":"theory","theory":{"axioms":[{"id":"A1","statement":"p"}]}}"#).unwrap();
+    let LogicOutcome::Theory(t) = r.outcome else { panic!() };
+    assert!(!t.summary.contains("VERIFIED"), "{}", t.summary);
+}

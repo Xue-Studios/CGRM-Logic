@@ -69,11 +69,42 @@ pub enum LogicOutcome {
     Hoare(HoareResult),
 }
 
+/// What the answer means, the same for every `kind`. `verdict` says it in the words of
+/// each solver; this is the field a program should read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Certain: what was asked holds (there is a solution, it follows, there is a path...).
+    Yes,
+    /// Certain: what was asked does not hold. `NOT_DERIVED` means these facts and rules do not give it.
+    No,
+    /// Certain: the premises, axioms or preconditions leave no case, so nothing follows from them.
+    Contradictory,
+    /// Not known: a limit was reached or nothing was asked. Never read it as `No`.
+    Undecided,
+}
+
+impl Status {
+    fn of(verdict: &str) -> Self {
+        match verdict {
+            "SAT" | "SAT (UNPROVED_UNIQUENESS)" | "UNIQUE_SOLUTION" | "VALID" | "VALID (PROVED)" | "EQUIVALENT"
+            | "PROVED" | "SHORTEST_PATH" | "ACYCLIC_DAG" | "THEORY_VERIFIED" | "VERIFIED" => Self::Yes,
+            "UNSAT" | "REFUTED" | "INVALID" | "INVALID (FALLACY)" | "NOT_EQUIVALENT" | "NOT_DERIVED" | "NO_PATH"
+            | "CYCLE_DETECTED" | "THEOREM_REFUTED" | "BUG_FOUND" => Self::No,
+            "VACUOUS_EXPLOSION" | "INCONSISTENT_AXIOMS" | "VACUOUS_PRECONDITION" => Self::Contradictory,
+            _ => Self::Undecided,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogicReport {
     pub title: String,
     pub kind: String,
+    pub status: Status,
     pub verdict: String,
+    /// True only for a positive answer: `UNSAT` or `BUG_FOUND` are just as certain and
+    /// come with `false`. Read `status` instead.
     pub is_proved: bool,
     pub solve_ms: f64,
     pub proof_sha256: String,
@@ -177,6 +208,7 @@ pub fn solve_logic(spec: &LogicSpec) -> Result<LogicReport, String> {
     Ok(LogicReport {
         title: spec.title.clone(),
         kind,
+        status: Status::of(&verdict),
         verdict,
         is_proved,
         solve_ms,
