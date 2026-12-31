@@ -1,11 +1,11 @@
 [package]
 name = "cgrm-logic"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Xue Studios LLC <contact@xuestudios.com>"]
 license = "Apache-2.0"
 homepage = "https://xuestudios.com"
-description = "Deterministic exact formal logic, DPLL SAT/equivalence verifier, finite-domain CSP solver, Datalog deductive engine, graph analyzer, and visual proof renderer for LLMs"
+description = "Deterministic exact formal logic, sound DPLL SAT/equivalence verifier, finite-domain CSP solver, Datalog deductive engine, graph analyzer, axiomatic theory MUS prover, Hoare imperative verifier, and visual proof renderer for LLMs"
 
 [dependencies]
 png = "0.17"

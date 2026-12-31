@@ -1,10 +1,13 @@
-//! CGRM-Logic: Deterministic exact formal logic, DPLL SAT/equivalence verifier,
-//! finite-domain CSP solver, Datalog deductive engine, graph analyzer, and visual proof renderer.
+//! CGRM-Logic: Deterministic exact formal logic, sound DPLL SAT/equivalence verifier,
+//! finite-domain CSP solver, Datalog deductive engine, graph analyzer, axiomatic theory
+//! consistency/MUS prover, Hoare imperative program verifier, and visual proof renderer.
 
 pub mod csp;
 pub mod datalog;
 pub mod graph;
+pub mod hoare;
 pub mod prop;
+pub mod theory;
 pub mod viz;
 
 use std::time::Instant;
@@ -15,14 +18,16 @@ use sha2::{Digest, Sha256};
 use crate::csp::{solve_csp, CspResult, CspSpec, CspVarSpec};
 use crate::datalog::{run_datalog, DatalogResult, DatalogSpec};
 use crate::graph::{analyze_graph, EdgeSpec, GraphResult, GraphSpec};
+use crate::hoare::{verify_hoare, HoareResult, HoareSpec, HoareVarSpec};
 use crate::prop::{run_entails, run_equivalent, run_sat, run_tautology, PropResult};
+use crate::theory::{verify_theory, NamedStatement, TheoryResult, TheorySpec};
 pub use crate::viz::render_proof_sheet_png;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogicSpec {
     #[serde(default = "def_title")]
     pub title: String,
-    /// "sat" | "tautology" | "equivalent" | "entails" | "csp" | "deduce" | "graph"
+    /// "sat" | "tautology" | "equivalent" | "entails" | "csp" | "deduce" | "graph" | "theory" | "hoare"
     pub kind: String,
 
     // Propositional fields
@@ -44,6 +49,10 @@ pub struct LogicSpec {
     pub datalog: Option<DatalogSpec>,
     #[serde(default)]
     pub graph: Option<GraphSpec>,
+    #[serde(default)]
+    pub theory: Option<TheorySpec>,
+    #[serde(default)]
+    pub hoare: Option<HoareSpec>,
 }
 
 fn def_title() -> String { "CGRM-Logic Verification".into() }
@@ -55,6 +64,8 @@ pub enum LogicOutcome {
     Csp(CspResult),
     Datalog(DatalogResult),
     Graph(GraphResult),
+    Theory(TheoryResult),
+    Hoare(HoareResult),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,31 +79,38 @@ pub struct LogicReport {
     pub outcome: LogicOutcome,
 }
 
-/// Compact system prompt (<450 tokens) teaching any local or cloud LLM to emit
-/// valid deterministic `CGRM-Logic` JSON verification queries.
-pub const LLM_LOGIC_SYSTEM_PROMPT: &str = r#"You are a formal logic & program verification assistant paired with CGRM-Logic (exact Rust SAT/CSP/Datalog/Graph verifier).
-Output ONLY a valid JSON object matching ONE of these exact schemas (no prose outside JSON):
+/// Anti-anchoring system prompt teaching any local or cloud LLM to formalize
+/// natural-language logic, axiomatic theories, and imperative code into exact `CGRM-Logic` JSON.
+/// Uses abstract placeholders (never real domain examples) to prevent small-LLM copy-paste hallucination.
+pub const LLM_LOGIC_SYSTEM_PROMPT: &str = r#"You translate the USER'S EXACT problem into ONE valid JSON object for CGRM-Logic (exact Rust verifier).
+CRITICAL RULES:
+- NEVER copy placeholder names from this prompt. ALWAYS use the exact variable/entity/function names from the user's message.
+- Output ONLY valid JSON, with no markdown fences and no explanation outside JSON.
 
-1. Code / Boolean Equivalence (`kind: "equivalent"`):
-{"title":"Auth Refactor Check","kind":"equivalent","lhs":"!(a && !b) && (c || d)","rhs":"(!a || b) && c"}
+Choose the EXACT `kind` that matches the user's task:
+1. Boolean logic puzzle / Knights-and-Knaves / finding truth values (`kind: "sat"`):
+   {"title":"<SHORT_TITLE>","kind":"sat","formula":"<CONJUNCTION_OF_ALL_CONSTRAINTS>"}
+   Tip: For Knights/Knaves where person X says S, encode `(X <-> (S))` and join all statements with `&&`.
+2. Checking if two boolean functions/refactors are identical (`kind: "equivalent"`):
+   {"title":"<SHORT_TITLE>","kind":"equivalent","lhs":"<ORIGINAL_BOOL_EXPR>","rhs":"<REFACTORED_BOOL_EXPR>"}
+3. Checking if premises strictly entail a single conclusion (`kind: "entails"`):
+   {"title":"<SHORT_TITLE>","kind":"entails","premises":["<P1>","<P2>"],"conclusion":"<C>"}
+4. Checking if a formula is always true (`kind: "tautology"`):
+   {"title":"<SHORT_TITLE>","kind":"tautology","formula":"<EXPR>"}
+5. Integer placement / scheduling / arithmetic constraints (`kind: "csp"`):
+   {"title":"<SHORT_TITLE>","kind":"csp","csp":{"variables":[{"name":"<V1>","domain":[1,2,3]}],"all_different":[["<V1>","<V2>"]],"constraints":["<V1> < <V2>","abs(<V1> - <V2>) == 1"]}}
+6. Relational rules / permissions / family / transitive facts (`kind: "deduce"`):
+   {"title":"<SHORT_TITLE>","kind":"deduce","datalog":{"facts":["pred(a, b)"],"rules":["head(X, Z) :- body1(X, Y), body2(Y, Z)"],"query":"head(a, ?)"}}
+7. Directed/weighted graph cycles, topological sort, shortest path (`kind: "graph"`):
+   {"title":"<SHORT_TITLE>","kind":"graph","graph":{"nodes":["<N1>","<N2>"],"edges":[{"from":"<N1>","to":"<N2>","weight":1}],"directed":true,"start":"<N1>","end":"<N2>"}}
+8. Axiomatic theory consistency + lemma/theorem proof chain (`kind: "theory"`):
+   {"title":"<SHORT_TITLE>","kind":"theory","theory":{"axioms":[{"id":"A1","statement":"<FORMULA>"}],"lemmas":[{"id":"L1","statement":"<FORMULA>"}],"theorems":[{"id":"T1","statement":"<FORMULA>"}]}}
+9. Imperative program verification with integer/bool variables, if/else, while, requires/ensures (`kind: "hoare"`):
+   {"title":"<SHORT_TITLE>","kind":"hoare","hoare":{"inputs":[{"name":"<X>","min":0,"max":20}],"requires":["<PRECOND>"],"program":"<SAFE_CODE_ENDING_IN_RETURN>","ensures":["<POSTCOND_USING_result_AND_old_X>"]}}
 
-2. Formal Argument / Syllogism Validity (`kind: "entails"`):
-{"title":"Syllogism Check","kind":"entails","premises":["A -> B","B -> C","C"],"conclusion":"A"}
-
-3. SAT or Tautology (`kind: "sat"` or `"tautology"`):
-{"title":"Formula Check","kind":"tautology","formula":"((A -> B) && !B) -> !A"}
-
-4. Finite-Domain Constraint Satisfaction (`kind: "csp"`):
-{"title":"Schedule CSP","kind":"csp","csp":{"variables":[{"name":"A","domain":[1,2,3,4,5]},{"name":"B","domain":[1,2,3,4,5]}],"all_different":[["A","B"]],"constraints":["A < B","A + B == 5"]}}
-
-5. Deductive Rules (`kind: "deduce"`):
-{"title":"RBAC Proof","kind":"deduce","datalog":{"facts":["member(alice, dev)"],"rules":["can(U, deploy) :- member(U, dev)"],"query":"can(alice, ?)"}}
-
-6. Graph / Dependencies (`kind: "graph"`):
-{"title":"Dep Check","kind":"graph","graph":{"nodes":["A","B","C"],"edges":[{"from":"A","to":"B","weight":2}],"directed":true,"start":"A","end":"C"}}
-
-Propositional operators: !, &&, ||, ^, ->, <-> (or not, and, or, xor, implies, iff).
-CSP constraints: ==, !=, <, <=, >, >=, +, -, *, abs(...). Always include EVERY variable in `csp.variables`."#;
+Boolean operators: !, &&, ||, ^ (XOR), ->, <->.
+CSP operators: ==, !=, <, <=, >, >=, +, -, *, abs(...).
+Hoare statements: let v = expr; v = expr; if (c) { ... } else { ... } while (c) { ... } assert(c); return expr; (functions: abs, min, max)."#;
 
 pub fn solve_logic(spec: &LogicSpec) -> Result<LogicReport, String> {
     let t0 = Instant::now();
@@ -135,6 +153,16 @@ pub fn solve_logic(spec: &LogicSpec) -> Result<LogicReport, String> {
             let r = analyze_graph(g)?;
             (r.verdict.clone(), r.is_proved, LogicOutcome::Graph(r))
         }
+        "theory" | "axioms" => {
+            let t = spec.theory.as_ref().ok_or("Missing 'theory' object for kind 'theory'.")?;
+            let r = verify_theory(t)?;
+            (r.verdict.clone(), r.is_proved, LogicOutcome::Theory(r))
+        }
+        "hoare" | "program" | "code" => {
+            let h = spec.hoare.as_ref().ok_or("Missing 'hoare' object for kind 'hoare'.")?;
+            let r = verify_hoare(h)?;
+            (r.verdict.clone(), r.is_proved, LogicOutcome::Hoare(r))
+        }
         other => return Err(format!("Unknown logic kind '{other}'.")),
     };
 
@@ -156,7 +184,15 @@ pub fn solve_logic(spec: &LogicSpec) -> Result<LogicReport, String> {
 }
 
 pub fn list_presets() -> &'static [&'static str] {
-    &["code_refactor_bug", "syllogism_fallacy", "schedule_csp", "rbac_deduce", "dep_cycle_graph"]
+    &[
+        "code_refactor_bug",
+        "syllogism_fallacy",
+        "schedule_csp",
+        "rbac_deduce",
+        "dep_cycle_graph",
+        "axiomatic_theory",
+        "hoare_withdraw_bug",
+    ]
 }
 
 pub fn preset_spec(name: &str) -> Result<LogicSpec, String> {
@@ -172,6 +208,8 @@ pub fn preset_spec(name: &str) -> Result<LogicSpec, String> {
             csp: None,
             datalog: None,
             graph: None,
+            theory: None,
+            hoare: None,
         }),
         "syllogism_fallacy" => Ok(LogicSpec {
             title: "DEDUCTIVE SYLLOGISM & HIDDEN FALLACY PROOF".into(),
@@ -189,6 +227,8 @@ pub fn preset_spec(name: &str) -> Result<LogicSpec, String> {
             csp: None,
             datalog: None,
             graph: None,
+            theory: None,
+            hoare: None,
         }),
         "schedule_csp" => Ok(LogicSpec {
             title: "5-TASK EXACT DEPENDENCY SCHEDULE (CSP)".into(),
@@ -221,6 +261,8 @@ pub fn preset_spec(name: &str) -> Result<LogicSpec, String> {
             }),
             datalog: None,
             graph: None,
+            theory: None,
+            hoare: None,
         }),
         "rbac_deduce" => Ok(LogicSpec {
             title: "RBAC TRANSITIVE PERMISSION PROOF (DATALOG)".into(),
@@ -246,6 +288,8 @@ pub fn preset_spec(name: &str) -> Result<LogicSpec, String> {
                 query: "can(alice, ?)".into(),
             }),
             graph: None,
+            theory: None,
+            hoare: None,
         }),
         "dep_cycle_graph" => Ok(LogicSpec {
             title: "MODULE DEPENDENCY DEADLOCK DETECTOR (GRAPH)".into(),
@@ -269,6 +313,61 @@ pub fn preset_spec(name: &str) -> Result<LogicSpec, String> {
                 directed: true,
                 start: None,
                 end: None,
+            }),
+            theory: None,
+            hoare: None,
+        }),
+        "axiomatic_theory" => Ok(LogicSpec {
+            title: "AXIOMATIC CONSISTENCY & LEMMA-THEOREM CHAIN".into(),
+            kind: "theory".into(),
+            formula: None,
+            lhs: None,
+            rhs: None,
+            premises: vec![],
+            conclusion: None,
+            csp: None,
+            datalog: None,
+            graph: None,
+            theory: Some(TheorySpec {
+                axioms: vec![
+                    NamedStatement { id: "A1".into(), statement: "sealed -> deterministic".into() },
+                    NamedStatement { id: "A2".into(), statement: "deterministic -> reproducible".into() },
+                    NamedStatement { id: "A3".into(), statement: "reproducible && audited -> certifiable".into() },
+                    NamedStatement { id: "A4".into(), statement: "sealed -> audited".into() },
+                ],
+                lemmas: vec![
+                    NamedStatement { id: "L1".into(), statement: "sealed -> reproducible".into() },
+                ],
+                theorems: vec![
+                    NamedStatement { id: "T1".into(), statement: "sealed -> certifiable".into() },
+                    NamedStatement { id: "T2".into(), statement: "!certifiable -> !sealed".into() },
+                ],
+            }),
+            hoare: None,
+        }),
+        "hoare_withdraw_bug" => Ok(LogicSpec {
+            title: "HOARE IMPERATIVE CONTRACT AUDIT (OVERDRAFT BUG)".into(),
+            kind: "hoare".into(),
+            formula: None,
+            lhs: None,
+            rhs: None,
+            premises: vec![],
+            conclusion: None,
+            csp: None,
+            datalog: None,
+            graph: None,
+            theory: None,
+            hoare: Some(HoareSpec {
+                inputs: vec![
+                    HoareVarSpec { name: "balance".into(), values: None, min: Some(0), max: Some(30) },
+                    HoareVarSpec { name: "amount".into(), values: None, min: Some(1), max: Some(30) },
+                    HoareVarSpec { name: "fee".into(), values: None, min: Some(0), max: Some(5) },
+                ],
+                requires: vec!["amount > 0 && amount <= balance".into()],
+                program: "let new_bal = balance - amount - fee; return new_bal;".into(),
+                ensures: vec!["result >= 0".into(), "result == old_balance - old_amount - old_fee".into()],
+                max_loop_iters: 64,
+                max_states: 100_000,
             }),
         }),
         other => Err(format!("Unknown preset '{other}'. Available: {}", list_presets().join(", "))),

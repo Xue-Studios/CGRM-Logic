@@ -34,8 +34,8 @@ enum Tok {
 }
 
 fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
-    if src.len() > 4096 {
-        return Err("Formula exceeds 4096 bytes.".into());
+    if src.len() > 65_536 {
+        return Err("Formula exceeds 65536 bytes.".into());
     }
     let bytes = src.as_bytes();
     let mut i = 0usize;
@@ -104,7 +104,14 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                             '⊕' => { toks.push(Tok::Xor); i += clen; }
                             '→' | '⇒' => { toks.push(Tok::Implies); i += clen; }
                             '↔' | '⇔' => { toks.push(Tok::Iff); i += clen; }
-                            _ => return Err(format!("Unsupported character '{ch}' in formula.")),
+                            _ => {
+                                let hint = if "+-*/%<>[]".contains(ch) || ch.is_ascii_digit() {
+                                    " Hint: arithmetic/integer constraints belong in kind='csp' or kind='hoare', not propositional 'sat'."
+                                } else {
+                                    ""
+                                };
+                                return Err(format!("Unsupported character '{ch}' in propositional formula.{hint}"));
+                            }
                         }
                     } else {
                         return Err("Unexpected end of formula.".into());
@@ -112,8 +119,8 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 }
             }
         }
-        if toks.len() > 1024 {
-            return Err("Formula token limit (1024) exceeded.".into());
+        if toks.len() > 16_384 {
+            return Err("Formula token limit (16384) exceeded.".into());
         }
     }
     toks.push(Tok::Eof);
@@ -184,7 +191,7 @@ impl Parser {
     }
     fn parse_unary(&mut self) -> Result<Formula, String> {
         self.depth += 1;
-        if self.depth > 48 {
+        if self.depth > 128 {
             return Err("Formula nesting depth exceeded.".into());
         }
         let res = match self.peek() {
@@ -350,10 +357,32 @@ impl Tseitin {
     }
 }
 
-fn dpll(clauses: &[Vec<i32>], assign: &mut [Option<bool>], steps: &mut usize) -> bool {
+/// Sound 3-state result from SAT solver: NEVER conflates step-budget exhaustion with UNSAT!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SatStatus {
+    Sat(BTreeMap<String, bool>),
+    Unsat,
+    UnknownTimeout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DpllOutcome {
+    Sat,
+    Unsat,
+    Timeout,
+}
+
+pub const DEFAULT_SAT_STEP_LIMIT: usize = 1_000_000;
+
+fn dpll(
+    clauses: &[Vec<i32>],
+    assign: &mut [Option<bool>],
+    steps: &mut usize,
+    step_limit: usize,
+) -> DpllOutcome {
     *steps += 1;
-    if *steps > 250_000 {
-        return false;
+    if *steps > step_limit {
+        return DpllOutcome::Timeout;
     }
 
     // Unit propagation loop
@@ -383,11 +412,10 @@ fn dpll(clauses: &[Vec<i32>], assign: &mut [Option<bool>], steps: &mut usize) ->
             if !sat {
                 all_sat = false;
                 if unassigned_count == 0 {
-                    // Conflict -> undo trail & backtrack
                     for v in trail {
                         assign[v] = None;
                     }
-                    return false;
+                    return DpllOutcome::Unsat;
                 }
                 if unassigned_count == 1 && unit_lit.is_none() {
                     unit_lit = Some(last_unassigned);
@@ -395,7 +423,7 @@ fn dpll(clauses: &[Vec<i32>], assign: &mut [Option<bool>], steps: &mut usize) ->
             }
         }
         if all_sat {
-            return true;
+            return DpllOutcome::Sat;
         }
         if let Some(lit) = unit_lit {
             let v = lit.unsigned_abs() as usize;
@@ -406,11 +434,14 @@ fn dpll(clauses: &[Vec<i32>], assign: &mut [Option<bool>], steps: &mut usize) ->
         }
     }
 
-    // Pick first unassigned variable in an unsatisfied clause
+    // Shortest-clause (MOMs-style) branching heuristic: pick an unassigned variable
+    // from the shortest currently unsatisfied clause to trigger rapid unit cascades.
+    let mut best_len = usize::MAX;
     let mut branch_var = None;
-    'outer: for cl in clauses {
+    for cl in clauses {
         let mut sat = false;
-        let mut candidate = None;
+        let mut unassigned = 0usize;
+        let mut first_unassigned = None;
         for &lit in cl {
             let v = lit.unsigned_abs() as usize;
             match assign[v] {
@@ -418,51 +449,76 @@ fn dpll(clauses: &[Vec<i32>], assign: &mut [Option<bool>], steps: &mut usize) ->
                     sat = true;
                     break;
                 }
-                None if candidate.is_none() => candidate = Some(v),
+                None => {
+                    unassigned += 1;
+                    if first_unassigned.is_none() {
+                        first_unassigned = Some(v);
+                    }
+                }
                 _ => {}
             }
         }
-        if !sat {
-            if let Some(v) = candidate {
-                branch_var = Some(v);
-                break 'outer;
+        if !sat && unassigned > 0 && unassigned < best_len {
+            best_len = unassigned;
+            branch_var = first_unassigned;
+            if best_len == 2 {
+                break;
             }
         }
     }
 
     let Some(v) = branch_var else {
-        return true;
+        return DpllOutcome::Sat;
     };
 
     for try_val in [true, false] {
         assign[v] = Some(try_val);
-        if dpll(clauses, assign, steps) {
-            return true;
+        match dpll(clauses, assign, steps, step_limit) {
+            DpllOutcome::Sat => return DpllOutcome::Sat,
+            DpllOutcome::Timeout => {
+                assign[v] = None;
+                for tv in trail {
+                    assign[tv] = None;
+                }
+                return DpllOutcome::Timeout;
+            }
+            DpllOutcome::Unsat => {}
         }
     }
     assign[v] = None;
     for tv in trail {
         assign[tv] = None;
     }
-    false
+    DpllOutcome::Unsat
 }
 
-/// Exact SAT solve returning `Some(model)` if satisfiable or `None` if `UNSAT`.
-pub fn solve_sat(f: &Formula, vars: &[String]) -> (Option<BTreeMap<String, bool>>, usize) {
+/// Sound SAT solve with explicit step limit: returns `Sat(model)`, `Unsat`, or `UnknownTimeout`.
+pub fn solve_sat_with_limit(
+    f: &Formula,
+    vars: &[String],
+    step_limit: usize,
+) -> (SatStatus, usize) {
     let mut ts = Tseitin::new(vars);
     let root = ts.encode(f);
     ts.clauses.push(vec![root]);
     let mut assign = vec![None; ts.next_id as usize];
     let mut steps = 0usize;
-    if dpll(&ts.clauses, &mut assign, &mut steps) {
-        let mut model = BTreeMap::new();
-        for (idx, name) in vars.iter().enumerate() {
-            model.insert(name.clone(), assign[idx + 1].unwrap_or(false));
+    match dpll(&ts.clauses, &mut assign, &mut steps, step_limit) {
+        DpllOutcome::Sat => {
+            let mut model = BTreeMap::new();
+            for (idx, name) in vars.iter().enumerate() {
+                model.insert(name.clone(), assign[idx + 1].unwrap_or(false));
+            }
+            (SatStatus::Sat(model), steps)
         }
-        (Some(model), steps)
-    } else {
-        (None, steps)
+        DpllOutcome::Unsat => (SatStatus::Unsat, steps),
+        DpllOutcome::Timeout => (SatStatus::UnknownTimeout, steps),
     }
+}
+
+/// Sound SAT solve using the default step budget (`1,000,000` steps).
+pub fn solve_sat(f: &Formula, vars: &[String]) -> (SatStatus, usize) {
+    solve_sat_with_limit(f, vars, DEFAULT_SAT_STEP_LIMIT)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -529,20 +585,35 @@ pub fn run_sat(formula_str: &str) -> Result<PropResult, String> {
     let mut vset = BTreeSet::new();
     collect_vars(&f, &mut vset);
     let vars: Vec<String> = vset.into_iter().collect();
-    let (model, steps) = solve_sat(&f, &vars);
+    let (status, steps) = solve_sat(&f, &vars);
     let (rows, total, sat_cnt) = build_truth_preview(&vars, &f, None, None);
-    let is_sat = model.is_some();
+    let (verdict, is_proved, summary, model) = match status {
+        SatStatus::Sat(m) => (
+            "SAT",
+            true,
+            "Formula is SATISFIABLE (exact witness model found).",
+            Some(m),
+        ),
+        SatStatus::Unsat => (
+            "UNSAT",
+            false,
+            "Formula is UNSATISFIABLE (contradiction under all assignments).",
+            None,
+        ),
+        SatStatus::UnknownTimeout => (
+            "UNKNOWN (TIMEOUT)",
+            false,
+            "Solver reached DPLL step budget before exhausting search space (result UNKNOWN, NOT proved UNSAT).",
+            None,
+        ),
+    };
     Ok(PropResult {
         mode: "sat".into(),
-        verdict: if is_sat { "SAT".into() } else { "UNSAT".into() },
-        is_proved: is_sat,
+        verdict: verdict.into(),
+        is_proved,
         variables: vars,
         dpll_steps: steps,
-        summary: if is_sat {
-            "Formula is SATISFIABLE (exact witness model found).".into()
-        } else {
-            "Formula is UNSATISFIABLE (contradiction under all assignments).".into()
-        },
+        summary: summary.into(),
         witness_or_counterexample: model,
         counterexample_detail: None,
         truth_table_preview: rows,
@@ -557,22 +628,40 @@ pub fn run_tautology(formula_str: &str) -> Result<PropResult, String> {
     collect_vars(&f, &mut vset);
     let vars: Vec<String> = vset.into_iter().collect();
     let neg = Formula::Not(Box::new(f.clone()));
-    let (cex, steps) = solve_sat(&neg, &vars);
+    let (status, steps) = solve_sat(&neg, &vars);
     let (rows, total, sat_cnt) = build_truth_preview(&vars, &f, None, None);
-    let proved = cex.is_none();
+    let (verdict, proved, summary, cex, detail) = match status {
+        SatStatus::Unsat => (
+            "PROVED",
+            true,
+            "Formula is a TAUTOLOGY (true under 100% of truth assignments).",
+            None,
+            None,
+        ),
+        SatStatus::Sat(m) => (
+            "REFUTED",
+            false,
+            "Formula is NOT a tautology (exact falsifying counterexample found).",
+            Some(m),
+            Some("Formula evaluates to FALSE under this assignment.".into()),
+        ),
+        SatStatus::UnknownTimeout => (
+            "UNKNOWN (TIMEOUT)",
+            false,
+            "Solver reached DPLL step budget before refuting or proving tautology (result UNKNOWN).",
+            None,
+            None,
+        ),
+    };
     Ok(PropResult {
         mode: "tautology".into(),
-        verdict: if proved { "PROVED".into() } else { "REFUTED".into() },
+        verdict: verdict.into(),
         is_proved: proved,
         variables: vars,
         dpll_steps: steps,
-        summary: if proved {
-            "Formula is a TAUTOLOGY (true under 100% of truth assignments).".into()
-        } else {
-            "Formula is NOT a tautology (exact falsifying counterexample found).".into()
-        },
+        summary: summary.into(),
         witness_or_counterexample: cex,
-        counterexample_detail: if proved { None } else { Some("Formula evaluates to FALSE under this assignment.".into()) },
+        counterexample_detail: detail,
         truth_table_preview: rows,
         total_rows: total,
         satisfying_rows: sat_cnt,
@@ -589,25 +678,42 @@ pub fn run_equivalent(lhs_str: &str, rhs_str: &str) -> Result<PropResult, String
 
     let iff = Formula::Iff(Box::new(a.clone()), Box::new(b.clone()));
     let diff = Formula::Xor(Box::new(a.clone()), Box::new(b.clone()));
-    let (cex, steps) = solve_sat(&diff, &vars);
+    let (status, steps) = solve_sat(&diff, &vars);
     let (rows, total, sat_cnt) = build_truth_preview(&vars, &iff, Some(&a), Some(&b));
-    let eq = cex.is_none();
-    let detail = cex.as_ref().map(|m| {
-        let va = eval_formula(&a, m);
-        let vb = eval_formula(&b, m);
-        format!("DIVERGENCE: LHS = {va}, RHS = {vb}")
-    });
+    let (verdict, eq, summary, cex, detail) = match status {
+        SatStatus::Unsat => (
+            "EQUIVALENT",
+            true,
+            "Expressions are 100% LOGICALLY EQUIVALENT (refactor is provably safe).",
+            None,
+            None,
+        ),
+        SatStatus::Sat(m) => {
+            let va = eval_formula(&a, &m);
+            let vb = eval_formula(&b, &m);
+            (
+                "NOT_EQUIVALENT",
+                false,
+                "Expressions are NOT EQUIVALENT (refactor introduces a logic bug; exact counterexample found).",
+                Some(m),
+                Some(format!("DIVERGENCE: LHS = {va}, RHS = {vb}")),
+            )
+        }
+        SatStatus::UnknownTimeout => (
+            "UNKNOWN (TIMEOUT)",
+            false,
+            "Solver reached DPLL step budget; equivalence NOT proved.",
+            None,
+            None,
+        ),
+    };
     Ok(PropResult {
         mode: "equivalent".into(),
-        verdict: if eq { "EQUIVALENT".into() } else { "NOT_EQUIVALENT".into() },
+        verdict: verdict.into(),
         is_proved: eq,
         variables: vars,
         dpll_steps: steps,
-        summary: if eq {
-            "Expressions are 100% LOGICALLY EQUIVALENT (refactor is provably safe).".into()
-        } else {
-            "Expressions are NOT EQUIVALENT (refactor introduces a logic bug; exact counterexample found).".into()
-        },
+        summary: summary.into(),
         witness_or_counterexample: cex,
         counterexample_detail: detail,
         truth_table_preview: rows,
@@ -636,28 +742,78 @@ pub fn run_entails(premises_str: &[String], conclusion_str: &str) -> Result<Prop
     for pf in &premises[1..] {
         prem_conj = Formula::And(Box::new(prem_conj), Box::new(pf.clone()));
     }
+
+    // Guard against Principle of Explosion (Ex Falso Quodlibet):
+    // Check whether the premises themselves are mutually consistent!
+    let (prem_status, prem_steps) = solve_sat(&prem_conj, &vars);
+    let entail_formula = Formula::Implies(Box::new(prem_conj.clone()), Box::new(conc.clone()));
+    let (rows, total, sat_cnt) = build_truth_preview(&vars, &entail_formula, Some(&prem_conj), Some(&conc));
+
+    if matches!(prem_status, SatStatus::Unsat) {
+        return Ok(PropResult {
+            mode: "entails".into(),
+            verdict: "VACUOUS_EXPLOSION".into(),
+            is_proved: false,
+            variables: vars,
+            dpll_steps: prem_steps,
+            summary: "Premises are MUTUALLY CONTRADICTORY (UNSAT). Any conclusion would follow vacuously by Principle of Explosion — use kind='theory' to extract the minimal contradicting axioms.".into(),
+            witness_or_counterexample: None,
+            counterexample_detail: Some("Premise set has ZERO satisfying models.".into()),
+            truth_table_preview: rows,
+            total_rows: total,
+            satisfying_rows: sat_cnt,
+        });
+    }
+    if matches!(prem_status, SatStatus::UnknownTimeout) {
+        return Ok(PropResult {
+            mode: "entails".into(),
+            verdict: "UNKNOWN (TIMEOUT)".into(),
+            is_proved: false,
+            variables: vars,
+            dpll_steps: prem_steps,
+            summary: "Premise consistency check hit DPLL step budget (result UNKNOWN).".into(),
+            witness_or_counterexample: None,
+            counterexample_detail: None,
+            truth_table_preview: rows,
+            total_rows: total,
+            satisfying_rows: sat_cnt,
+        });
+    }
+
     // Check (P1 & ... & Pn) & !C == UNSAT
     let refutation = Formula::And(Box::new(prem_conj.clone()), Box::new(Formula::Not(Box::new(conc.clone()))));
-    let entail_formula = Formula::Implies(Box::new(prem_conj.clone()), Box::new(conc.clone()));
-    let (cex, steps) = solve_sat(&refutation, &vars);
-    let (rows, total, sat_cnt) = build_truth_preview(&vars, &entail_formula, Some(&prem_conj), Some(&conc));
-    let valid = cex.is_none();
-    let detail = if valid {
-        None
-    } else {
-        Some("All premises are TRUE, yet conclusion is FALSE under this counterexample.".into())
+    let (status, ref_steps) = solve_sat(&refutation, &vars);
+    let steps = prem_steps + ref_steps;
+    let (verdict, valid, summary, cex, detail) = match status {
+        SatStatus::Unsat => (
+            "VALID (PROVED)",
+            true,
+            "Argument is LOGICALLY VALID (premises are consistent and conclusion strictly follows).",
+            None,
+            None,
+        ),
+        SatStatus::Sat(m) => (
+            "INVALID (FALLACY)",
+            false,
+            "Argument is LOGICALLY INVALID / FALLACY (exact counterexample found).",
+            Some(m),
+            Some("All premises are TRUE, yet conclusion is FALSE under this counterexample.".into()),
+        ),
+        SatStatus::UnknownTimeout => (
+            "UNKNOWN (TIMEOUT)",
+            false,
+            "Solver reached DPLL step budget; entailment NOT proved.",
+            None,
+            None,
+        ),
     };
     Ok(PropResult {
         mode: "entails".into(),
-        verdict: if valid { "VALID (PROVED)".into() } else { "INVALID (FALLACY)".into() },
+        verdict: verdict.into(),
         is_proved: valid,
         variables: vars,
         dpll_steps: steps,
-        summary: if valid {
-            "Argument is LOGICALLY VALID (conclusion strictly follows from premises).".into()
-        } else {
-            "Argument is LOGICALLY INVALID / FALLACY (exact counterexample found).".into()
-        },
+        summary: summary.into(),
         witness_or_counterexample: cex,
         counterexample_detail: detail,
         truth_table_preview: rows,
@@ -701,5 +857,19 @@ mod tests {
         let cex = inv.witness_or_counterexample.unwrap();
         assert_eq!(cex["wet"], true);
         assert_eq!(cex["rain"], false);
+
+        // Principle of Explosion guard: contradictory premises MUST NOT return VALID (PROVED)!
+        let exp = run_entails(&["A".into(), "!A".into()], "moon_is_cheese").unwrap();
+        assert!(!exp.is_proved);
+        assert_eq!(exp.verdict, "VACUOUS_EXPLOSION");
+    }
+
+    #[test]
+    fn test_dpll_timeout_is_unknown_never_unsat() {
+        // Tiny budget (1 step) on a non-trivial formula MUST report UnknownTimeout, NEVER Unsat!
+        let f = parse_formula("(a || b) && (c || d) && (!a || !c) && (!b || !d)").unwrap();
+        let vars: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        let (st, _) = solve_sat_with_limit(&f, &vars, 1);
+        assert_eq!(st, SatStatus::UnknownTimeout);
     }
 }

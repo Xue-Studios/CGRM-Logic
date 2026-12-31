@@ -118,6 +118,13 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
         '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         '?' => [0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0b00000, 0b00100],
+        '%' => [0b11001, 0b11010, 0b00100, 0b00100, 0b01011, 0b10011, 0b00000],
+        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        '{' => [0b00110, 0b01000, 0b01000, 0b10000, 0b01000, 0b01000, 0b00110],
+        '}' => [0b01100, 0b00010, 0b00010, 0b00001, 0b00010, 0b00010, 0b01100],
+        ';' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b00100, 0b01000],
+        '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
         _ => [0; 7],
     }
 }
@@ -493,6 +500,126 @@ pub fn render_proof_sheet_png(spec: &LogicSpec, report: &LogicReport) -> Result<
                     let lbl = trunc(name, 6);
                     draw_text(&mut img, nx as i32 - (lbl.len() as i32) * 6, ny as i32 - 7, &lbl, 2, [241, 245, 249]);
                 }
+            }
+        }
+
+        LogicOutcome::Theory(t) => {
+            fill_rect(&mut img, 28, 112, 760, 868, [15, 21, 30]);
+            stroke_rect(&mut img, 28, 112, 760, 868, [38, 52, 72]);
+            draw_text(&mut img, 52, 134, "AXIOMATIC SYSTEM & CONSISTENCY", 2, [56, 189, 248]);
+            let mut y = 172;
+            y = draw_wrapped(&mut img, 52, y, &t.summary, 54, 2, pill_fg);
+            y += 14;
+            if let Some(ref ts) = spec.theory {
+                draw_text(&mut img, 52, y, "AXIOMS:", 2, [148, 163, 184]);
+                y += 24;
+                for ax in ts.axioms.iter().take(12) {
+                    let in_mus = t.minimal_unsat_core.contains(&ax.id);
+                    let is_red = t.redundant_axioms.contains(&ax.id);
+                    let col = if in_mus {
+                        [253, 164, 175]
+                    } else if is_red {
+                        [251, 191, 36]
+                    } else {
+                        [203, 213, 225]
+                    };
+                    let tag = if in_mus { "[MUS!] " } else if is_red { "[RED] " } else { "[AX]  " };
+                    y = draw_wrapped(&mut img, 60, y, &format!("{tag}{}: {}", ax.id, ax.statement), 52, 2, col);
+                }
+            }
+
+            fill_rect(&mut img, 788, 112, 1572, 868, [15, 21, 30]);
+            stroke_rect(&mut img, 788, 112, 1572, 868, [38, 52, 72]);
+            draw_text(
+                &mut img,
+                812,
+                134,
+                &format!("DEDUCTIVE PROOF CHAIN ({}/{} PROVED)", t.proved_count, t.total_goals),
+                2,
+                [56, 189, 248],
+            );
+            let mut cy = 178;
+            for st in t.steps.iter().take(10) {
+                let ok = st.status == "PROVED";
+                let bg = if ok { [14, 42, 42] } else { [58, 22, 32] };
+                let bd = if ok { [16, 185, 129] } else { [244, 63, 94] };
+                fill_rect(&mut img, 812, cy, 1546, cy + 56, bg);
+                stroke_rect(&mut img, 812, cy, 1546, cy + 56, bd);
+                draw_text(
+                    &mut img,
+                    828,
+                    cy + 8,
+                    &format!("[{}] {} ({}): {}", st.status, st.id, st.role.to_ascii_uppercase(), trunc(&st.statement, 34)),
+                    2,
+                    if ok { [167, 243, 208] } else { [254, 205, 211] },
+                );
+                let detail = if let Some(ref cex) = st.counterexample {
+                    let pairs: Vec<String> = cex.iter().take(5).map(|(k, v)| format!("{k}={v}")).collect();
+                    format!("CEX: {}", pairs.join(", "))
+                } else {
+                    format!("EXACT PROOF VERIFIED ({} DPLL STEPS)", st.dpll_steps)
+                };
+                draw_text(&mut img, 828, cy + 32, &trunc(&detail, 56), 2, [203, 213, 225]);
+                cy += 66;
+            }
+        }
+
+        LogicOutcome::Hoare(h) => {
+            fill_rect(&mut img, 28, 112, 760, 868, [15, 21, 30]);
+            stroke_rect(&mut img, 28, 112, 760, 868, [38, 52, 72]);
+            draw_text(&mut img, 52, 134, "HOARE CONTRACT & IMPERATIVE CODE", 2, [56, 189, 248]);
+            let mut y = 172;
+            y = draw_wrapped(&mut img, 52, y, &h.summary, 54, 2, pill_fg);
+            y += 12;
+            if let Some(ref hs) = spec.hoare {
+                draw_text(&mut img, 52, y, "REQUIRES:", 2, [148, 163, 184]);
+                y += 22;
+                for r in hs.requires.iter().take(4) {
+                    y = draw_wrapped(&mut img, 64, y, r, 52, 2, [125, 211, 252]);
+                }
+                y += 8;
+                draw_text(&mut img, 52, y, "PROGRAM:", 2, [148, 163, 184]);
+                y += 22;
+                y = draw_wrapped(&mut img, 64, y, &hs.program, 52, 2, [226, 232, 240]);
+                y += 8;
+                draw_text(&mut img, 52, y, "ENSURES:", 2, [251, 191, 36]);
+                y += 22;
+                for e in hs.ensures.iter().take(4) {
+                    y = draw_wrapped(&mut img, 64, y, e, 52, 2, [253, 224, 71]);
+                }
+            }
+
+            fill_rect(&mut img, 788, 112, 1572, 868, [15, 21, 30]);
+            stroke_rect(&mut img, 788, 112, 1572, 868, [38, 52, 72]);
+            draw_text(
+                &mut img,
+                812,
+                134,
+                &format!("STATES CHECKED: {} / {} ({})", h.states_checked, h.total_domain_size, if h.exhaustive { "EXHAUSTIVE" } else { "BOUNDED" }),
+                2,
+                [56, 189, 248],
+            );
+            if let Some(ref cex) = h.counterexample {
+                let mut cy = 180;
+                draw_text(&mut img, 812, cy, &format!("FAILURE KIND: {}", cex.kind), 2, [253, 164, 175]);
+                cy += 28;
+                cy = draw_wrapped(&mut img, 812, cy, &format!("VIOLATED: {}", cex.violated_contract), 56, 2, [253, 224, 71]);
+                cy += 14;
+                let ins: Vec<String> = cex.inputs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                cy = draw_wrapped(&mut img, 812, cy, &format!("INPUTS: {}", ins.join(", ")), 56, 2, [125, 211, 252]);
+                if let Some(rv) = cex.return_value {
+                    draw_text(&mut img, 812, cy + 4, &format!("RETURN VALUE: {rv}"), 2, [254, 205, 211]);
+                    cy += 28;
+                }
+                cy += 14;
+                draw_text(&mut img, 812, cy, "EXECUTION TRACE:", 2, [148, 163, 184]);
+                cy += 24;
+                for (i, line) in cex.trace.iter().take(12).enumerate() {
+                    draw_text(&mut img, 824, cy, &format!("{:02}. {}", i + 1, trunc(line, 52)), 2, [203, 213, 225]);
+                    cy += 24;
+                }
+            } else {
+                draw_text(&mut img, 812, 220, "ZERO BUGS FOUND ACROSS CHECKED STATES.", 3, pill_fg);
             }
         }
     }

@@ -270,6 +270,8 @@ pub fn solve_csp(spec: &CspSpec) -> Result<CspResult, String> {
     let mut assign = vec![None; spec.variables.len()];
     let mut solutions: Vec<BTreeMap<String, i64>> = Vec::new();
     let mut nodes = 0usize;
+    let mut timed_out = false;
+    const MAX_CSP_NODES: usize = 300_000;
 
     fn backtrack(
         spec: &CspSpec,
@@ -279,8 +281,13 @@ pub fn solve_csp(spec: &CspSpec) -> Result<CspResult, String> {
         solutions: &mut Vec<BTreeMap<String, i64>>,
         max_sols: usize,
         nodes: &mut usize,
+        timed_out: &mut bool,
     ) {
-        if solutions.len() >= max_sols || *nodes > 300_000 {
+        if solutions.len() >= max_sols {
+            return;
+        }
+        if *nodes >= MAX_CSP_NODES {
+            *timed_out = true;
             return;
         }
         *nodes += 1;
@@ -323,30 +330,39 @@ pub fn solve_csp(spec: &CspSpec) -> Result<CspResult, String> {
 
         for val in best_vals {
             assign[v] = Some(val);
-            backtrack(spec, domains, constraints, assign, solutions, max_sols, nodes);
-            if solutions.len() >= max_sols {
+            backtrack(spec, domains, constraints, assign, solutions, max_sols, nodes, timed_out);
+            if solutions.len() >= max_sols || *timed_out {
                 break;
             }
         }
         assign[v] = None;
     }
 
-    backtrack(spec, &domains, &compiled, &mut assign, &mut solutions, max_sols, &mut nodes);
+    backtrack(spec, &domains, &compiled, &mut assign, &mut solutions, max_sols, &mut nodes, &mut timed_out);
 
-    let verdict = match solutions.len() {
-        0 => "UNSAT",
-        1 => "UNIQUE_SOLUTION",
-        _ => "SAT",
-    };
-    let summary = match solutions.len() {
-        0 => "No assignment satisfies all constraints (PROVED IMPOSSIBLE / UNSAT).".into(),
-        1 => format!("Exact UNIQUE solution proved in {nodes} search nodes."),
-        n => format!("Found {n} valid solutions (capped at {max_sols}) in {nodes} search nodes."),
+    let (verdict, is_proved, summary) = if solutions.is_empty() && timed_out {
+        (
+            "UNKNOWN (TIMEOUT)",
+            false,
+            format!("CSP search hit {MAX_CSP_NODES} node budget without finding a solution (result UNKNOWN, NOT proved UNSAT)."),
+        )
+    } else if solutions.len() == 1 && timed_out {
+        (
+            "SAT (UNPROVED_UNIQUENESS)",
+            true,
+            format!("Found 1 valid solution, but hit {MAX_CSP_NODES} node budget before proving uniqueness."),
+        )
+    } else {
+        match solutions.len() {
+            0 => ("UNSAT", false, "No assignment satisfies all constraints (PROVED IMPOSSIBLE / UNSAT).".into()),
+            1 => ("UNIQUE_SOLUTION", true, format!("Exact UNIQUE solution proved in {nodes} search nodes.")),
+            n => ("SAT", true, format!("Found {n} valid solutions (capped at {max_sols}) in {nodes} search nodes.")),
+        }
     };
 
     Ok(CspResult {
         verdict: verdict.into(),
-        is_proved: !solutions.is_empty(),
+        is_proved,
         solutions_found: solutions.len(),
         search_nodes: nodes,
         summary,

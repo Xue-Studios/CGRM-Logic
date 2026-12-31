@@ -11,7 +11,7 @@ use cgrm_logic::{
 
 fn usage() {
     eprintln!(
-        "cgrm-logic v0.1.0 — Deterministic Formal Logic, SAT, CSP, Datalog & Graph Verifier\n\
+        "cgrm-logic v0.2.0 — Deterministic Formal Logic, SAT, CSP, Datalog, Graph, Theory & Hoare Verifier\n\
          \n\
          USAGE:\n\
            cgrm-logic preset <name> [--png out.png] [--json-out spec.json]\n\
