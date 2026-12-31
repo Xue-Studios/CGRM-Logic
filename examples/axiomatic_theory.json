@@ -1,0 +1,49 @@
+{
+  "title": "AXIOMATIC CONSISTENCY & LEMMA-THEOREM CHAIN",
+  "kind": "theory",
+  "formula": null,
+  "lhs": null,
+  "rhs": null,
+  "premises": [],
+  "conclusion": null,
+  "csp": null,
+  "datalog": null,
+  "graph": null,
+  "theory": {
+    "axioms": [
+      {
+        "id": "A1",
+        "statement": "sealed -> deterministic"
+      },
+      {
+        "id": "A2",
+        "statement": "deterministic -> reproducible"
+      },
+      {
+        "id": "A3",
+        "statement": "reproducible && audited -> certifiable"
+      },
+      {
+        "id": "A4",
+        "statement": "sealed -> audited"
+      }
+    ],
+    "lemmas": [
+      {
+        "id": "L1",
+        "statement": "sealed -> reproducible"
+      }
+    ],
+    "theorems": [
+      {
+        "id": "T1",
+        "statement": "sealed -> certifiable"
+      },
+      {
+        "id": "T2",
+        "statement": "!certifiable -> !sealed"
+      }
+    ]
+  },
+  "hoare": null
+}
