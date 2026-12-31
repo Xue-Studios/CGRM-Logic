@@ -339,6 +339,10 @@ pub fn solve_csp(spec: &CspSpec) -> Result<CspResult, String> {
         if v.domain.is_empty() || v.domain.len() > 64 {
             return Err(format!("Variable '{}' domain must have 1..64 integer values.", v.name));
         }
+        // `1 < 2` between variables called "1" and "2" would compare the numbers.
+        if !v.name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            return Err(format!("Variable '{}' must start with a letter, for example 'v{}'.", v.name, v.name.trim()));
+        }
         if vmap.insert(v.name.clone(), idx).is_some() {
             return Err(format!("Variable '{}' appears twice. Give each variable once.", v.name));
         }
@@ -367,6 +371,9 @@ pub fn solve_csp(spec: &CspSpec) -> Result<CspResult, String> {
             .iter()
             .map(|name| vmap.get(name).copied().ok_or_else(|| format!("Unknown var '{name}' in all_different.")))
             .collect::<Result<_, _>>()?;
+        if let Some(name) = group.iter().enumerate().find_map(|(i, n)| group[..i].contains(n).then_some(n)) {
+            return Err(format!("'{name}' appears twice in one all_different group, and it can't differ from itself."));
+        }
         for i in 0..ids.len() {
             for j in (i + 1)..ids.len() {
                 compiled.push(CompiledConstraint {

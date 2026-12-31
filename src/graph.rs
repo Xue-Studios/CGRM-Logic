@@ -191,6 +191,9 @@ pub fn analyze_graph(spec: &GraphSpec) -> Result<GraphResult, String> {
             }
             for &(v, w) in &adj[u] {
                 let next = cost + w;
+                if next.is_infinite() {
+                    return Err("The weights are too large to add up. Use a bigger unit.".into());
+                }
                 if next < dist[v] {
                     dist[v] = next;
                     prev[v] = u;

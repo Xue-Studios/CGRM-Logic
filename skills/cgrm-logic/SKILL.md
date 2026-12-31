@@ -18,9 +18,11 @@ Use `cgrm-logic` to offload formal reasoning, boolean refactor verification, con
 - `hoare`: Checks a short integer program against `requires` and `ensures` on every input of a bounded range.
 
 ## Request
-`cgrm-logic spec` prints the exact JSON for each `kind`; send it with `cgrm-logic solve --stdin`. A misspelt field is an error.
+`cgrm-logic spec` prints the exact JSON for each `kind`; send it with `cgrm-logic solve --stdin`. A misspelt field, or one that the `kind` does not read, is an error.
 
 - Operators, tightest first, as in code: `!`, then `==` and `!=`, then `^`, `&&`, `||`, `->`, `<->`.
 - In `deduce`, write names in lower case (`ana`), variables as `X`, `Y`, and `?` for what the query looks for.
+- Write each name the same way everywhere. `Wet` and `wet`, or `Ana` and `ana`, in one request is an error, because the answer would be about the spelling.
+- In `hoare`, `/` drops the fraction, `//` starts a comment, and a block changes an outer variable with `v = ...`, without `let`. An unknown name or function is an error in the request and never `BUG_FOUND`.
 - Read `status` first: `yes`, `no`, `contradictory` (the premises clash or no input fits, so nothing follows) or `undecided` (a limit was reached).
 - `UNKNOWN (TIMEOUT)`, `UNKNOWN_SPACE_EXCEEDED` and `UNKNOWN_LOOP_LIMIT` mean that nothing was proved either way. Do not report them as true or false.

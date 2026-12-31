@@ -53,10 +53,46 @@ pub struct DatalogResult {
     pub summary: String,
 }
 
-/// Reads as a variable: `?`, `?x`, `_` or a word that starts with a capital letter.
+/// Reads as a variable: `?`, `?x`, `_`, `_x` or a word that starts with a capital letter.
 fn is_var(term: &str) -> bool {
-    term == "_" || term.starts_with(|c: char| c == '?' || c.is_uppercase())
+    term.starts_with(|c: char| c == '?' || c == '_' || c.is_uppercase())
 }
+
+/// `'ana'` and `"ana"` are the name ana. Returns the name when the term is quoted.
+fn unquoted(term: &str) -> Option<&str> {
+    ['\'', '"'].iter().find_map(|&q| term.strip_prefix(q)?.strip_suffix(q)).map(str::trim)
+}
+
+/// The same relation or name written in two ways would be two different ones, and the
+/// answer would be a wrong "not derivable".
+fn check_spelling<'a>(words: impl Iterator<Item = &'a String>, what: &str) -> Result<(), String> {
+    let mut seen: BTreeMap<String, &String> = BTreeMap::new();
+    for w in words {
+        if let Some(other) = seen.insert(w.to_lowercase(), w) {
+            if other != w {
+                return Err(format!("'{other}' and '{w}' would be two different {what}. Write them the same way everywhere, in lower case."));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One letter missing, added or changed, or two swapped.
+fn one_slip(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (ra, rb) = (&a[start..a.len() - end], &b[start..b.len() - end]);
+    let numbered = ra.iter().chain(rb).any(char::is_ascii_digit); // step1 and step2 are not a slip
+    !numbered && a.len().min(b.len()) >= 4 && (ra.len().max(rb.len()) <= 1 || (ra.len() == 2 && rb.len() == 2 && ra[0] == rb[1] && ra[1] == rb[0]))
+}
+
+/// Relations that people write to compare. There are none here, and as unknown relations
+/// they never held.
+const COMPARISONS: [&str; 20] = [
+    "neq", "ne", "eq", "equal", "equals", "not_equal", "notequal", "different", "distinct", "diff", "dif", "lt", "le", "gt", "ge",
+    "less", "greater", "less_than", "greater_than", "not",
+];
 
 /// `X`, `Y2`: the usual way to write a variable. `Bob` is far more likely a name.
 fn is_short_var(term: &str) -> bool {
@@ -86,6 +122,12 @@ pub fn parse_atom(raw: &str) -> Result<Atom, String> {
     let args: Vec<String> = s[open + 1..s.len() - 1].split(',').map(|a| a.trim().to_string()).collect();
     if let Some(bad) = args.iter().find(|a| !plain(a, "?-.@/:+# '\"")) {
         return Err(format!("'{bad}' in '{raw}' is not a valid argument. Use names, numbers, variables (X) or ?."));
+    }
+    for a in &args {
+        let bare = unquoted(a).unwrap_or(a);
+        if bare.starts_with(['\'', '"']) || bare.is_empty() || (unquoted(a).is_some() && bare.starts_with(['?', '_'])) {
+            return Err(format!("'{a}' in '{raw}' can't be read as a name. Inside quotes use letters, digits and spaces, without commas."));
+        }
     }
     Ok(Atom { pred: pred.to_string(), args })
 }
@@ -175,7 +217,7 @@ impl Join<'_> {
         let known: Vec<String> = pat
             .args
             .iter()
-            .map_while(|a| if is_var(a) { self.subst.get(a).cloned() } else { Some(a.clone()) })
+            .map_while(|a| if a.starts_with('?') { self.subst.get(a).cloned() } else { Some(a.clone()) })
             .collect();
         for tuple in set.range(known.clone()..).take_while(|t| t.starts_with(&known)) {
             *self.steps += 1;
@@ -185,7 +227,7 @@ impl Join<'_> {
             let mut added: Vec<String> = Vec::new();
             let mut ok = true;
             for (p_arg, f_arg) in pat.args.iter().zip(tuple) {
-                if !is_var(p_arg) {
+                if !p_arg.starts_with('?') {
                     ok = p_arg == f_arg;
                 } else if let Some(bound) = self.subst.get(p_arg) {
                     ok = bound == f_arg;
@@ -218,6 +260,7 @@ pub fn run_datalog(spec: &DatalogSpec) -> Result<DatalogResult, String> {
     let given = spec.facts.iter().map(|f| parse_atom(f)).collect::<Result<Vec<_>, _>>()?;
     let mut rules = spec.rules.iter().map(|r| parse_rule(r)).collect::<Result<Vec<_>, _>>()?;
     let mut query = parse_atom(&spec.query)?;
+    let mut given = given;
 
     // A fact is about definite things, so a capital in a fact is a name (Ana), not a
     // variable. The same word can't be both, and a name nobody mentioned can't be a
@@ -227,8 +270,16 @@ pub fn run_datalog(spec: &DatalogSpec) -> Result<DatalogResult, String> {
         if let Some(unknown) = atom.args.iter().find(|a| a.starts_with('?') || *a == "_") {
             return Err(format!("Fact '{raw}' has '{unknown}'. A fact needs a definite name there."));
         }
-        names.extend(atom.args.iter().filter(|a| is_var(a)).cloned());
+        names.extend(atom.args.iter().map(|a| unquoted(a).unwrap_or(a)).filter(|a| is_var(a)).map(str::to_string));
     }
+    let quoted: BTreeSet<String> = rules
+        .iter()
+        .flat_map(|r| r.body.iter().chain([&r.head]))
+        .chain([&query])
+        .flat_map(|atom| &atom.args)
+        .filter_map(|a| unquoted(a).map(str::to_string))
+        .collect();
+    names.extend(quoted.iter().filter(|a| is_var(a)).cloned());
     for r in &rules {
         for arg in r.body.iter().chain([&r.head]).flat_map(|atom| &atom.args) {
             if names.contains(arg) {
@@ -239,20 +290,53 @@ pub fn run_datalog(spec: &DatalogSpec) -> Result<DatalogResult, String> {
             }
         }
     }
+    // From here on a variable starts with '?', and everything else is a definite name.
     let shown_query = query.fmt_str();
+    let bare = |arg: &mut String, names: &BTreeSet<String>| {
+        *arg = match unquoted(arg) {
+            Some(name) => name.to_string(),
+            None if is_var(arg) && !arg.starts_with('?') && !names.contains(arg) => format!("?{arg}"),
+            None => arg.clone(),
+        };
+    };
     for (i, arg) in query.args.iter_mut().enumerate() {
         if arg == "?" || arg == "_" {
             *arg = format!("?any{i}");
-        } else if is_var(arg) && !arg.starts_with('?') && !names.contains(arg) && !is_short_var(arg) {
+        } else if arg.starts_with(char::is_uppercase) && !names.contains(arg) && !is_short_var(arg) {
             return Err(format!(
                 "'{arg}' in the query is not in any fact. If it is a name, write it in lower case ({}); if it is what you are looking for, write ?.",
                 arg.to_lowercase()
             ));
         }
+        bare(arg, &names);
     }
+    for arg in rules.iter_mut().flat_map(|r| r.body.iter_mut().chain([&mut r.head])).flat_map(|atom| atom.args.iter_mut()) {
+        bare(arg, &names);
+    }
+    for arg in given.iter_mut().flat_map(|atom| atom.args.iter_mut()) {
+        *arg = unquoted(arg).unwrap_or(arg).to_string();
+    }
+    let atoms = || given.iter().chain(rules.iter().flat_map(|r| r.body.iter().chain([&r.head]))).chain([&query]);
+    check_spelling(atoms().map(|a| &a.pred), "relations")?;
+    check_spelling(atoms().flat_map(|a| &a.args).filter(|a| !a.starts_with('?')), "names")?;
 
     let mut defined: BTreeSet<(String, usize)> = given.iter().map(|a| (a.pred.clone(), a.args.len())).collect();
     defined.extend(rules.iter().map(|r| (r.head.pred.clone(), r.head.args.len())));
+    for a in rules.iter().flat_map(|r| &r.body).chain([&query]) {
+        let (name, n) = (&a.pred, a.args.len());
+        if defined.iter().any(|(p, k)| p == name && *k == n) {
+            continue;
+        }
+        if COMPARISONS.contains(&name.to_lowercase().as_str()) {
+            return Err(format!("There is no built-in '{name}'. Comparisons are not supported in rules: give the pairs that hold as facts, for example different(a, b)."));
+        }
+        if let Some((_, k)) = defined.iter().find(|(p, _)| p == name) {
+            return Err(format!("'{name}' is used with {n} argument(s) and defined with {k}. Use the same number everywhere."));
+        }
+        if let Some((p, _)) = defined.iter().find(|(p, k)| *k == n && one_slip(p, name)) {
+            return Err(format!("No fact or rule gives '{name}'. Did you mean '{p}'?"));
+        }
+    }
     let missing: BTreeSet<String> = rules
         .iter()
         .flat_map(|r| &r.body)
@@ -310,7 +394,7 @@ pub fn run_datalog(spec: &DatalogSpec) -> Result<DatalogResult, String> {
     for tuple in facts.get(&(query.pred.clone(), query.args.len())).into_iter().flatten() {
         let mut bound: BTreeMap<&str, &str> = BTreeMap::new();
         let fits = query.args.iter().zip(tuple).all(|(qa, fa)| {
-            if is_var(qa) && !names.contains(qa) {
+            if qa.starts_with('?') {
                 *bound.entry(qa).or_insert(fa) == fa
             } else {
                 qa == fa

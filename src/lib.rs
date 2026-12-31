@@ -141,13 +141,47 @@ Choose the EXACT `kind` that matches the user's task:
    {"title":"<SHORT_TITLE>","kind":"hoare","hoare":{"inputs":[{"name":"<X>","min":0,"max":20}],"requires":["<PRECOND>"],"program":"<SAFE_CODE_ENDING_IN_RETURN>","ensures":["<POSTCOND_USING_result_AND_old_X>"]}}
 
 Boolean operators, tightest first, as in code: !, == and !=, ^ (XOR), &&, ||, ->, <->. Use parentheses when in doubt.
-Datalog: names in lower case (ana), variables in capitals (X, Y), ? for the unknown in the query. No negation, no 'or': write one rule per case.
+Write each name the same way everywhere: Wet and wet is an error. Send only the fields of your `kind`.
+Datalog: names in lower case (ana), variables in capitals (X, Y), ? for the unknown in the query. No negation, no 'or', no comparisons such as neq: write one rule per case.
 CSP operators: ==, !=, <, <=, >, >=, +, -, *, abs(...).
-Hoare statements: let v = expr; v = expr; if (c) { ... } else { ... } while (c) { ... } assert(c); return expr; (functions: abs, min, max)."#;
+Hoare statements: let v = expr; v = expr; if (c) { ... } else { ... } while (c) { ... } assert(c); return expr; (functions: abs, min, max). `/` drops the fraction, as in Rust, and // starts a comment. Inside { } write v = expr, without let, to change v. In ensures use only result, old_X and the inputs."#;
+
+/// A field that this `kind` does not read would be left out of the answer without a word:
+/// `sat` with `premises` used to answer about the formula alone.
+fn check_fields(spec: &LogicSpec, kind: &str) -> Result<(), String> {
+    let reads: &[&str] = match kind {
+        "sat" | "tautology" => &["formula"],
+        "equivalent" | "equiv" => &["lhs", "rhs"],
+        "entails" | "valid" => &["premises", "conclusion"],
+        "csp" => &["csp"],
+        "deduce" | "datalog" => &["datalog"],
+        "graph" => &["graph"],
+        "theory" | "axioms" => &["theory"],
+        "hoare" | "program" | "code" => &["hoare"],
+        _ => return Ok(()),
+    };
+    let given = [
+        ("formula", spec.formula.is_some()),
+        ("lhs", spec.lhs.is_some()),
+        ("rhs", spec.rhs.is_some()),
+        ("premises", !spec.premises.is_empty()),
+        ("conclusion", spec.conclusion.is_some()),
+        ("csp", spec.csp.is_some()),
+        ("datalog", spec.datalog.is_some()),
+        ("graph", spec.graph.is_some()),
+        ("theory", spec.theory.is_some()),
+        ("hoare", spec.hoare.is_some()),
+    ];
+    match given.iter().find(|(name, there)| *there && !reads.contains(name)) {
+        Some((extra, _)) => Err(format!("kind '{kind}' does not read '{extra}', only {}. Remove it or change the kind.", reads.join(" and "))),
+        None => Ok(()),
+    }
+}
 
 pub fn solve_logic(spec: &LogicSpec) -> Result<LogicReport, String> {
     let t0 = Instant::now();
     let kind = spec.kind.to_ascii_lowercase();
+    check_fields(spec, &kind)?;
 
     let (verdict, is_proved, outcome) = match kind.as_str() {
         "sat" => {

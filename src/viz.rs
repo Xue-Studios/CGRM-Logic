@@ -4,7 +4,7 @@
 
 use std::io::BufWriter;
 
-use crate::{LogicOutcome, LogicReport, LogicSpec};
+use crate::{LogicOutcome, LogicReport, LogicSpec, Status};
 
 const W: usize = 1600;
 const H: usize = 900;
@@ -169,10 +169,11 @@ fn draw_wrapped(buf: &mut [u8], x: i32, mut y: i32, text: &str, max_chars: usize
 }
 
 fn trunc(s: &str, max_c: usize) -> String {
-    if s.len() <= max_c {
+    // Counted in letters: cutting at a byte stopped the program inside an accent.
+    if s.chars().count() <= max_c {
         s.to_string()
     } else {
-        format!("{}..", &s[..max_c.saturating_sub(2)])
+        s.chars().take(max_c.saturating_sub(2)).chain("..".chars()).collect()
     }
 }
 
@@ -259,7 +260,12 @@ pub fn render_proof_sheet_png(spec: &LogicSpec, report: &LogicReport) -> Result<
             y = y.max(460);
             fill_rect(&mut img, 50, y, 716, 842, [19, 27, 39]);
             stroke_rect(&mut img, 50, y, 716, 842, pill_border);
-            let box_title = if p.is_proved {
+            // An answer that was not reached must not be drawn as a proof.
+            let undecided = report.status == Status::Undecided;
+            let unsat = !p.is_proved && !undecided && p.witness_or_counterexample.is_none();
+            let box_title = if undecided {
+                "NO ANSWER WITHIN THE LIMIT"
+            } else if p.is_proved || unsat {
                 "EXACT WITNESS / PROOF SUMMARY"
             } else {
                 "EXACT COUNTEREXAMPLE (REFUTATION)"
@@ -290,7 +296,14 @@ pub fn render_proof_sheet_png(spec: &LogicSpec, report: &LogicReport) -> Result<
                     cx += cw + 12;
                 }
             } else {
-                draw_text(&mut img, 70, cy, "ZERO COUNTEREXAMPLES EXIST (100% PROVED)", 2, [110, 231, 183]);
+                let (line, color) = if undecided {
+                    ("NOTHING WAS PROVED EITHER WAY.", pill_fg)
+                } else if unsat {
+                    ("NO ASSIGNMENT MAKES IT TRUE (PROVED).", [110, 231, 183])
+                } else {
+                    ("ZERO COUNTEREXAMPLES EXIST (100% PROVED)", [110, 231, 183])
+                };
+                draw_text(&mut img, 70, cy, line, 2, color);
                 draw_text(&mut img, 70, cy + 30, &format!("DPLL STEPS: {} | TOTAL STATES: {}", p.dpll_steps, p.total_rows.map_or("OVER 2^63".into(), |n| n.to_string())), 2, [148, 163, 184]);
             }
 
@@ -622,7 +635,12 @@ pub fn render_proof_sheet_png(spec: &LogicSpec, report: &LogicReport) -> Result<
                     cy += 24;
                 }
             } else {
-                draw_text(&mut img, 812, 220, "ZERO BUGS FOUND ACROSS CHECKED STATES.", 3, pill_fg);
+                let line = match report.status {
+                    Status::Yes => "ZERO BUGS FOUND ACROSS CHECKED STATES.",
+                    Status::Contradictory => "NO INPUT FITS: NOTHING WAS CHECKED.",
+                    _ => "NOT FINISHED: NOTHING WAS PROVED.",
+                };
+                draw_text(&mut img, 812, 220, line, 3, pill_fg);
             }
         }
     }
