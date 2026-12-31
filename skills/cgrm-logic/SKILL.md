@@ -12,5 +12,14 @@ Use `cgrm-logic` to offload formal reasoning, boolean refactor verification, con
 - `entails`: Prove whether premises logically entail a conclusion (`VALID`) or refute fallacies with an exact counterexample (`INVALID`).
 - `sat` / `tautology`: Exact Tseitin CNF + DPLL SAT solver.
 - `csp`: Exact finite-domain integer constraint satisfaction (`all_different` + arithmetic comparisons).
-- `deduce`: Stratified Datalog least fixed-point deduction with step-by-step proof trace.
-- `graph`: Cycle/deadlock detection, Kahn topological sort, and exact Dijkstra shortest paths.
+- `deduce`: Datalog least fixed-point deduction with step-by-step proof trace. Positive rules only: no negation, no comparisons, one rule per case instead of `or`.
+- `graph`: Cycle/deadlock detection in directed graphs, Kahn topological sort, and exact Dijkstra shortest paths (`start` and `end`).
+- `theory`: Consistency of a set of axioms (with the clashing ones), redundant axioms, and proofs of lemmas and theorems.
+- `hoare`: Checks a short integer program against `requires` and `ensures` on every input of a bounded range.
+
+## Request
+`cgrm-logic spec` prints the exact JSON for each `kind`; send it with `cgrm-logic solve --stdin`. A misspelt field is an error.
+
+- Operators, tightest first, as in code: `!`, then `==` and `!=`, then `^`, `&&`, `||`, `->`, `<->`.
+- In `deduce`, write names in lower case (`ana`), variables as `X`, `Y`, and `?` for what the query looks for.
+- `UNKNOWN (TIMEOUT)`, `UNKNOWN_SPACE_EXCEEDED` and `UNKNOWN_LOOP_LIMIT` mean that nothing was proved either way. Do not report them as true or false.

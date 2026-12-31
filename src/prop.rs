@@ -28,6 +28,11 @@ enum Tok {
     Xor,
     Implies,
     Iff,
+    /// `==` and `!=` bind tighter than `&&`, as in every programming language.
+    EqEq,
+    NotEq,
+    /// `^`, also tighter than `&&` in code. The word `xor` and `⊕` stay looser than `||`.
+    Caret,
     LParen,
     RParen,
     Eof,
@@ -60,10 +65,10 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             toks.push(Tok::Or);
             i += 2;
         } else if rest.starts_with("==") {
-            toks.push(Tok::Iff);
+            toks.push(Tok::EqEq);
             i += 2;
         } else if rest.starts_with("!=") {
-            toks.push(Tok::Xor);
+            toks.push(Tok::NotEq);
             i += 2;
         } else {
             match c {
@@ -72,7 +77,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 '!' | '~' => { toks.push(Tok::Not); i += 1; }
                 '&' => { toks.push(Tok::And); i += 1; }
                 '|' => { toks.push(Tok::Or); i += 1; }
-                '^' => { toks.push(Tok::Xor); i += 1; }
+                '^' => { toks.push(Tok::Caret); i += 1; }
                 '1' => { toks.push(Tok::True); i += 1; }
                 '0' => { toks.push(Tok::False); i += 1; }
                 _ if c.is_ascii_alphabetic() || c == '_' => {
@@ -157,7 +162,12 @@ impl Parser {
         let lhs = self.parse_xor()?;
         if matches!(self.peek(), Tok::Implies) {
             self.eat();
+            self.depth += 1;
+            if self.depth > 128 {
+                return Err("Formula nesting depth exceeded.".into());
+            }
             let rhs = self.parse_implies()?; // right-associative
+            self.depth -= 1;
             return Ok(Formula::Implies(Box::new(lhs), Box::new(rhs)));
         }
         Ok(lhs)
@@ -172,20 +182,40 @@ impl Parser {
         Ok(lhs)
     }
     fn parse_or(&mut self) -> Result<Formula, String> {
-        let mut lhs = self.parse_and()?;
+        let mut terms = vec![self.parse_and()?];
         while matches!(self.peek(), Tok::Or) {
             self.eat();
-            let rhs = self.parse_and()?;
-            lhs = Formula::Or(Box::new(lhs), Box::new(rhs));
+            terms.push(self.parse_and()?);
+        }
+        Ok(join_all(terms, Formula::Or))
+    }
+    fn parse_and(&mut self) -> Result<Formula, String> {
+        let mut terms = vec![self.parse_caret()?];
+        while matches!(self.peek(), Tok::And) {
+            self.eat();
+            terms.push(self.parse_caret()?);
+        }
+        Ok(join_all(terms, Formula::And))
+    }
+    fn parse_caret(&mut self) -> Result<Formula, String> {
+        let mut lhs = self.parse_equality()?;
+        while matches!(self.peek(), Tok::Caret) {
+            self.eat();
+            let rhs = self.parse_equality()?;
+            lhs = Formula::Xor(Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
-    fn parse_and(&mut self) -> Result<Formula, String> {
+    fn parse_equality(&mut self) -> Result<Formula, String> {
         let mut lhs = self.parse_unary()?;
-        while matches!(self.peek(), Tok::And) {
-            self.eat();
+        while matches!(self.peek(), Tok::EqEq | Tok::NotEq) {
+            let same = matches!(self.eat(), Tok::EqEq);
             let rhs = self.parse_unary()?;
-            lhs = Formula::And(Box::new(lhs), Box::new(rhs));
+            lhs = if same {
+                Formula::Iff(Box::new(lhs), Box::new(rhs))
+            } else {
+                Formula::Xor(Box::new(lhs), Box::new(rhs))
+            };
         }
         Ok(lhs)
     }
@@ -223,6 +253,52 @@ impl Parser {
     }
 }
 
+/// Joins the terms of `a && b && c ...`. A long list becomes a balanced tree: one
+/// nested term inside the next, thousands deep, used to overflow the stack.
+pub fn join_all(terms: Vec<Formula>, op: fn(Box<Formula>, Box<Formula>) -> Formula) -> Formula {
+    const LONG: usize = 64;
+    let mut terms = terms;
+    while terms.len() > LONG {
+        let mut pairs = Vec::with_capacity(terms.len().div_ceil(2));
+        let mut it = terms.into_iter();
+        while let Some(a) = it.next() {
+            pairs.push(match it.next() {
+                Some(b) => op(Box::new(a), Box::new(b)),
+                None => a,
+            });
+        }
+        terms = pairs;
+    }
+    let first = terms.remove(0);
+    terms.into_iter().fold(first, |acc, f| op(Box::new(acc), Box::new(f)))
+}
+
+/// Everything below walks the formula recursively, and Windows gives the main
+/// thread only 1 MB of stack.
+const MAX_FORMULA_DEPTH: usize = 400;
+
+fn check_depth(f: &Formula) -> Result<(), String> {
+    let mut pending = vec![(f, 1usize)];
+    while let Some((node, depth)) = pending.pop() {
+        if depth > MAX_FORMULA_DEPTH {
+            return Err(format!("Formula nesting depth exceeded ({MAX_FORMULA_DEPTH}). Split it with parentheses."));
+        }
+        match node {
+            Formula::Const(_) | Formula::Var(_) => {}
+            Formula::Not(a) => pending.push((a, depth + 1)),
+            Formula::And(a, b)
+            | Formula::Or(a, b)
+            | Formula::Xor(a, b)
+            | Formula::Implies(a, b)
+            | Formula::Iff(a, b) => {
+                pending.push((a, depth + 1));
+                pending.push((b, depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_formula(src: &str) -> Result<Formula, String> {
     let toks = tokenize(src)?;
     let mut p = Parser { toks, pos: 0, depth: 0 };
@@ -230,6 +306,7 @@ pub fn parse_formula(src: &str) -> Result<Formula, String> {
     if !matches!(p.peek(), Tok::Eof) {
         return Err(format!("Unexpected trailing token {:?} in formula '{src}'.", p.peek()));
     }
+    check_depth(&f)?;
     Ok(f)
 }
 
@@ -374,14 +451,19 @@ enum DpllOutcome {
 
 pub const DEFAULT_SAT_STEP_LIMIT: usize = 1_000_000;
 
+/// Clauses that one solve may read. A step reads the whole formula, so a limit on
+/// steps alone let 100 variables run for minutes.
+const MAX_CLAUSE_READS: usize = 400_000_000;
+
 fn dpll(
     clauses: &[Vec<i32>],
     assign: &mut [Option<bool>],
     steps: &mut usize,
+    reads: &mut usize,
     step_limit: usize,
 ) -> DpllOutcome {
     *steps += 1;
-    if *steps > step_limit {
+    if *steps > step_limit || *reads > MAX_CLAUSE_READS {
         return DpllOutcome::Timeout;
     }
 
@@ -390,6 +472,7 @@ fn dpll(
     loop {
         let mut unit_lit: Option<i32> = None;
         let mut all_sat = true;
+        *reads += clauses.len();
         for cl in clauses {
             let mut sat = false;
             let mut unassigned_count = 0usize;
@@ -473,7 +556,7 @@ fn dpll(
 
     for try_val in [true, false] {
         assign[v] = Some(try_val);
-        match dpll(clauses, assign, steps, step_limit) {
+        match dpll(clauses, assign, steps, reads, step_limit) {
             DpllOutcome::Sat => return DpllOutcome::Sat,
             DpllOutcome::Timeout => {
                 assign[v] = None;
@@ -503,7 +586,8 @@ pub fn solve_sat_with_limit(
     ts.clauses.push(vec![root]);
     let mut assign = vec![None; ts.next_id as usize];
     let mut steps = 0usize;
-    match dpll(&ts.clauses, &mut assign, &mut steps, step_limit) {
+    let mut reads = 0usize;
+    match dpll(&ts.clauses, &mut assign, &mut steps, &mut reads, step_limit) {
         DpllOutcome::Sat => {
             let mut model = BTreeMap::new();
             for (idx, name) in vars.iter().enumerate() {
@@ -544,8 +628,12 @@ pub struct PropResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counterexample_detail: Option<String>,
     pub truth_table_preview: Vec<TruthRow>,
-    pub total_rows: usize,
-    pub satisfying_rows: usize,
+    /// Absent with 64 variables or more, where 2^n does not fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_rows: Option<usize>,
+    /// Absent when the table was not built (more than 6 variables). It used to say 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub satisfying_rows: Option<usize>,
 }
 
 fn build_truth_preview(
@@ -553,9 +641,9 @@ fn build_truth_preview(
     f_main: &Formula,
     f_lhs: Option<&Formula>,
     f_rhs: Option<&Formula>,
-) -> (Vec<TruthRow>, usize, usize) {
+) -> (Vec<TruthRow>, Option<usize>, Option<usize>) {
     if vars.len() > 6 {
-        return (Vec::new(), 1usize.checked_shl(vars.len() as u32).unwrap_or(0), 0);
+        return (Vec::new(), 1usize.checked_shl(vars.len() as u32), None);
     }
     let total = 1usize << vars.len();
     let mut rows = Vec::with_capacity(total);
@@ -577,7 +665,7 @@ fn build_truth_preview(
             result: res,
         });
     }
-    (rows, total, sat_count)
+    (rows, Some(total), Some(sat_count))
 }
 
 pub fn run_sat(formula_str: &str) -> Result<PropResult, String> {
@@ -726,6 +814,9 @@ pub fn run_entails(premises_str: &[String], conclusion_str: &str) -> Result<Prop
     if premises_str.is_empty() {
         return Err("'entails' requires at least 1 premise.".into());
     }
+    if premises_str.len() > 256 {
+        return Err("'entails' supports up to 256 premises.".into());
+    }
     let mut premises = Vec::with_capacity(premises_str.len());
     let mut vset = BTreeSet::new();
     for ps in premises_str {
@@ -738,10 +829,7 @@ pub fn run_entails(premises_str: &[String], conclusion_str: &str) -> Result<Prop
     let vars: Vec<String> = vset.into_iter().collect();
 
     // Conjunction of all premises
-    let mut prem_conj = premises[0].clone();
-    for pf in &premises[1..] {
-        prem_conj = Formula::And(Box::new(prem_conj), Box::new(pf.clone()));
-    }
+    let prem_conj = join_all(premises, Formula::And);
 
     // Guard against Principle of Explosion (Ex Falso Quodlibet):
     // Check whether the premises themselves are mutually consistent!

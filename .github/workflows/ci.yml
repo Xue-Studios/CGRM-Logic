@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      # The built program, not only the library: each example must be solved and drawn.
+      - name: Solve every example
+        run: |
+          mkdir -p renders
+          for f in examples/*.json; do
+            echo "== $f"
+            ./target/release/cgrm-logic solve --in "$f" --png "renders/$(basename "$f" .json).png" | grep -E '^  "(verdict|proof_sha256)"'
+          done
+      # Windows gives a program 1 MB of stack; a long request must not end the process.
+      - name: Long requests
+        run: |
+          long=$(printf 'a && %.0s' $(seq 6000))
+          printf '{"kind":"sat","formula":"%sa"}' "$long" | ./target/release/cgrm-logic solve --stdin | grep '"verdict": "SAT"'
+          if printf '{"kind":"sat","formula":"a","formulla":"b"}' | ./target/release/cgrm-logic solve --stdin; then exit 1; fi

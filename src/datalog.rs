@@ -1,4 +1,4 @@
-//! Exact Stratified Datalog / Horn-Clause Deductive Inference Engine.
+//! Exact Datalog / Horn-Clause Deductive Inference Engine (positive rules, no negation).
 //!
 //! Computes the exact minimal fixed point of facts + rules with full derivation proof traces.
 
@@ -26,6 +26,7 @@ pub struct Rule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DatalogSpec {
     pub facts: Vec<String>,
     pub rules: Vec<String>,
@@ -42,7 +43,7 @@ pub struct ProofStep {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatalogResult {
-    pub verdict: String, // "PROVED" | "NOT_DERIVED"
+    pub verdict: String, // "PROVED" | "NOT_DERIVED" | "UNKNOWN (TIMEOUT)"
     pub is_proved: bool,
     pub query: String,
     pub matches: Vec<String>,
@@ -52,30 +53,41 @@ pub struct DatalogResult {
     pub summary: String,
 }
 
+/// Reads as a variable: `?`, `?x`, `_` or a word that starts with a capital letter.
 fn is_var(term: &str) -> bool {
-    term == "?" || term.starts_with('?') || term.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+    term == "_" || term.starts_with(|c: char| c == '?' || c.is_uppercase())
+}
+
+/// `X`, `Y2`: the usual way to write a variable. `Bob` is far more likely a name.
+fn is_short_var(term: &str) -> bool {
+    let mut cs = term.chars();
+    cs.next().is_some_and(char::is_uppercase) && cs.all(|c| c.is_ascii_digit())
+}
+
+fn plain(word: &str, extra: &str) -> bool {
+    !word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || c == '_' || extra.contains(c))
 }
 
 pub fn parse_atom(raw: &str) -> Result<Atom, String> {
-    let s = raw.trim().trim_end_matches('.');
-    let open = s.find('(').ok_or_else(|| format!("Invalid atom '{raw}': missing '('"))?;
-    let close = s.rfind(')').ok_or_else(|| format!("Invalid atom '{raw}': missing ')'"))?;
-    if close <= open {
-        return Err(format!("Malformed atom '{raw}'."));
+    let s = raw.trim().trim_end_matches('.').trim_end();
+    let open = s
+        .find('(')
+        .ok_or_else(|| format!("'{raw}' is not of the form name(a, b). Comparisons such as X != Y are not supported in rules."))?;
+    if !s.ends_with(')') {
+        return Err(format!("'{raw}' must end with ')'. Write one fact or one rule per text, and no 'or' (;): use one rule per case."));
     }
-    let pred = s[..open].trim().to_string();
-    if pred.is_empty() {
-        return Err(format!("Empty predicate in '{raw}'."));
+    let pred = s[..open].trim();
+    if let Some(p) = ["not ", "!", "~", "\\+", "¬"].iter().find(|p| pred.to_lowercase().starts_with(**p)) {
+        return Err(format!("'{raw}': negation ('{}') is not supported. Rules can only use facts that hold.", p.trim()));
     }
-    let args: Vec<String> = s[open + 1..close]
-        .split(',')
-        .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty())
-        .collect();
-    if args.is_empty() {
-        return Err(format!("Atom '{raw}' must have at least 1 argument."));
+    if !plain(pred, "-") {
+        return Err(format!("'{pred}' in '{raw}' is not a valid relation name. Use letters, digits and _."));
     }
-    Ok(Atom { pred, args })
+    let args: Vec<String> = s[open + 1..s.len() - 1].split(',').map(|a| a.trim().to_string()).collect();
+    if let Some(bad) = args.iter().find(|a| !plain(a, "?-.@/:+# '\"")) {
+        return Err(format!("'{bad}' in '{raw}' is not a valid argument. Use names, numbers, variables (X) or ?."));
+    }
+    Ok(Atom { pred: pred.to_string(), args })
 }
 
 fn split_body_atoms(body_str: &str) -> Result<Vec<Atom>, String> {
@@ -109,165 +121,226 @@ pub fn parse_rule(raw: &str) -> Result<Rule, String> {
         .split_once(":-")
         .ok_or_else(|| format!("Rule '{raw}' missing ':-' separator."))?;
     let head = parse_atom(h)?;
-    let body = split_body_atoms(b)?;
+    if b.contains(';') {
+        return Err(format!("Rule '{raw}': 'or' (;) is not supported. Write one rule for each case."));
+    }
+    let mut body = split_body_atoms(b)?;
+    // Each `?` or `_` stands for "anything", on its own.
+    let mut n = 0usize;
+    for arg in body.iter_mut().flat_map(|atom| atom.args.iter_mut()) {
+        if arg == "?" || arg == "_" {
+            n += 1;
+            *arg = format!("?any{n}");
+        }
+    }
+    if let Some(free) = head.args.iter().find(|a| is_var(a) && !body.iter().any(|atom| atom.args.contains(a))) {
+        return Err(format!("Rule '{raw}': '{free}' is in the conclusion but not in the conditions, so it has no value."));
+    }
     Ok(Rule { raw: raw.trim().to_string(), head, body })
 }
 
-fn match_body(
-    body: &[Atom],
-    idx: usize,
-    facts: &BTreeSet<Atom>,
-    subst: &mut BTreeMap<String, String>,
-    used: &mut Vec<Atom>,
-    out: &mut Vec<(BTreeMap<String, String>, Vec<Atom>)>,
-) {
-    if out.len() > 2048 {
-        return;
-    }
-    if idx == body.len() {
-        out.push((subst.clone(), used.clone()));
-        return;
-    }
-    let pat = &body[idx];
-    for f in facts {
-        if f.pred != pat.pred || f.args.len() != pat.args.len() {
-            continue;
-        }
-        let mut added: Vec<String> = Vec::new();
-        let mut ok = true;
-        for (p_arg, f_arg) in pat.args.iter().zip(f.args.iter()) {
-            if is_var(p_arg) {
-                if let Some(bound) = subst.get(p_arg) {
-                    if bound != f_arg {
-                        ok = false;
-                        break;
-                    }
+/// Limits count work, not seconds, so the same request always gets the same answer.
+const MAX_FACTS: usize = 20_000;
+const MAX_MATCH_STEPS: usize = 5_000_000;
+
+type Facts = BTreeMap<(String, usize), BTreeSet<Vec<String>>>;
+
+struct Join<'a> {
+    rule: &'a Rule,
+    facts: &'a Facts,
+    subst: BTreeMap<String, String>,
+    used: Vec<Atom>,
+    fresh: BTreeMap<Atom, Vec<Atom>>,
+    steps: &'a mut usize,
+}
+
+impl Join<'_> {
+    /// Tries every way to satisfy the conditions from `idx` on. False when out of budget.
+    fn run(&mut self, idx: usize) -> bool {
+        let Some(pat) = self.rule.body.get(idx) else {
+            let head = &self.rule.head;
+            let args = head.args.iter().map(|a| self.subst.get(a).unwrap_or(a).clone()).collect::<Vec<_>>();
+            let known = self.facts.get(&(head.pred.clone(), args.len())).is_some_and(|set| set.contains(&args));
+            if !known {
+                let atom = Atom { pred: head.pred.clone(), args };
+                self.fresh.entry(atom).or_insert_with(|| self.used.clone());
+            }
+            return self.fresh.len() <= MAX_FACTS;
+        };
+        let facts = self.facts;
+        let Some(set) = facts.get(&(pat.pred.clone(), pat.args.len())) else {
+            return true;
+        };
+        // Tuples are sorted, so the known arguments at the front pick where to look.
+        let known: Vec<String> = pat
+            .args
+            .iter()
+            .map_while(|a| if is_var(a) { self.subst.get(a).cloned() } else { Some(a.clone()) })
+            .collect();
+        for tuple in set.range(known.clone()..).take_while(|t| t.starts_with(&known)) {
+            *self.steps += 1;
+            if *self.steps > MAX_MATCH_STEPS {
+                return false;
+            }
+            let mut added: Vec<String> = Vec::new();
+            let mut ok = true;
+            for (p_arg, f_arg) in pat.args.iter().zip(tuple) {
+                if !is_var(p_arg) {
+                    ok = p_arg == f_arg;
+                } else if let Some(bound) = self.subst.get(p_arg) {
+                    ok = bound == f_arg;
                 } else {
-                    subst.insert(p_arg.clone(), f_arg.clone());
+                    self.subst.insert(p_arg.clone(), f_arg.clone());
                     added.push(p_arg.clone());
                 }
-            } else if p_arg != f_arg {
-                ok = false;
-                break;
+                if !ok {
+                    break;
+                }
+            }
+            let mut go_on = true;
+            if ok {
+                self.used.push(Atom { pred: pat.pred.clone(), args: tuple.clone() });
+                go_on = self.run(idx + 1);
+                self.used.pop();
+            }
+            for k in added {
+                self.subst.remove(&k);
+            }
+            if !go_on {
+                return false;
             }
         }
-        if ok {
-            used.push(f.clone());
-            match_body(body, idx + 1, facts, subst, used, out);
-            used.pop();
-        }
-        for k in added {
-            subst.remove(&k);
-        }
+        true
     }
 }
 
 pub fn run_datalog(spec: &DatalogSpec) -> Result<DatalogResult, String> {
-    let mut facts = BTreeSet::new();
-    for fs in &spec.facts {
-        facts.insert(parse_atom(fs)?);
+    let given = spec.facts.iter().map(|f| parse_atom(f)).collect::<Result<Vec<_>, _>>()?;
+    let mut rules = spec.rules.iter().map(|r| parse_rule(r)).collect::<Result<Vec<_>, _>>()?;
+    let mut query = parse_atom(&spec.query)?;
+
+    // A fact is about definite things, so a capital in a fact is a name (Ana), not a
+    // variable. The same word can't be both, and a name nobody mentioned can't be a
+    // variable either: `can(Bob, delete)` used to be "proved" by `can(Ana, delete)`.
+    let mut names = BTreeSet::new();
+    for (atom, raw) in given.iter().zip(&spec.facts) {
+        if let Some(unknown) = atom.args.iter().find(|a| a.starts_with('?') || *a == "_") {
+            return Err(format!("Fact '{raw}' has '{unknown}'. A fact needs a definite name there."));
+        }
+        names.extend(atom.args.iter().filter(|a| is_var(a)).cloned());
     }
-    let mut rules = Vec::new();
-    for rs in &spec.rules {
-        rules.push(parse_rule(rs)?);
+    for r in &rules {
+        for arg in r.body.iter().chain([&r.head]).flat_map(|atom| &atom.args) {
+            if names.contains(arg) {
+                return Err(format!(
+                    "'{arg}' is a name in the facts and reads as a variable in the rule '{}'. Write names in lower case and variables as X, Y, Z.",
+                    r.raw
+                ));
+            }
+        }
     }
-    let query = parse_atom(&spec.query)?;
+    let shown_query = query.fmt_str();
+    for (i, arg) in query.args.iter_mut().enumerate() {
+        if arg == "?" || arg == "_" {
+            *arg = format!("?any{i}");
+        } else if is_var(arg) && !arg.starts_with('?') && !names.contains(arg) && !is_short_var(arg) {
+            return Err(format!(
+                "'{arg}' in the query is not in any fact. If it is a name, write it in lower case ({}); if it is what you are looking for, write ?.",
+                arg.to_lowercase()
+            ));
+        }
+    }
+
+    let mut defined: BTreeSet<(String, usize)> = given.iter().map(|a| (a.pred.clone(), a.args.len())).collect();
+    defined.extend(rules.iter().map(|r| (r.head.pred.clone(), r.head.args.len())));
+    let missing: BTreeSet<String> = rules
+        .iter()
+        .flat_map(|r| &r.body)
+        .chain([&query])
+        .filter(|a| !defined.contains(&(a.pred.clone(), a.args.len())))
+        .map(|a| format!("{} with {} argument(s)", a.pred, a.args.len()))
+        .collect();
+
+    let mut facts = Facts::new();
+    let mut total = 0usize;
+    for atom in given {
+        total += usize::from(facts.entry((atom.pred, atom.args.len())).or_default().insert(atom.args));
+    }
+    if total > MAX_FACTS {
+        return Err(format!("Datalog supports up to {MAX_FACTS} facts."));
+    }
 
     let mut trace: Vec<ProofStep> = Vec::new();
     let mut iterations = 0usize;
+    let mut steps = 0usize;
+    let mut complete = true;
 
-    // Least fixed-point evaluation
-    for _ in 0..64 {
+    // Least fixed-point evaluation: it ends when a round adds nothing.
+    rules.retain(|r| r.body.iter().all(|a| defined.contains(&(a.pred.clone(), a.args.len()))));
+    while complete {
         iterations += 1;
-        let mut newly_derived: Vec<(Atom, ProofStep)> = Vec::new();
+        let mut round: BTreeMap<Atom, ProofStep> = BTreeMap::new();
         for r in &rules {
-            let mut subst = BTreeMap::new();
-            let mut used = Vec::new();
-            let mut bindings = Vec::new();
-            match_body(&r.body, 0, &facts, &mut subst, &mut used, &mut bindings);
-            for (b, from_atoms) in bindings {
-                let mut head_args = Vec::with_capacity(r.head.args.len());
-                let mut ground = true;
-                for a in &r.head.args {
-                    if is_var(a) {
-                        if let Some(val) = b.get(a) {
-                            head_args.push(val.clone());
-                        } else {
-                            ground = false;
-                            break;
-                        }
-                    } else {
-                        head_args.push(a.clone());
-                    }
-                }
-                if !ground {
-                    continue;
-                }
-                let derived = Atom { pred: r.head.pred.clone(), args: head_args };
-                if !facts.contains(&derived) && !newly_derived.iter().any(|(a, _)| a == &derived) {
-                    newly_derived.push((
-                        derived.clone(),
-                        ProofStep {
-                            fact: derived.fmt_str(),
-                            via_rule: r.raw.clone(),
-                            from_facts: from_atoms.iter().map(|a| a.fmt_str()).collect(),
-                        },
-                    ));
-                }
+            let mut join = Join { rule: r, facts: &facts, subst: BTreeMap::new(), used: Vec::new(), fresh: BTreeMap::new(), steps: &mut steps };
+            complete &= join.run(0);
+            for (atom, from) in join.fresh {
+                let step = ProofStep {
+                    fact: atom.fmt_str(),
+                    via_rule: r.raw.clone(),
+                    from_facts: from.iter().map(Atom::fmt_str).collect(),
+                };
+                round.entry(atom).or_insert(step);
+            }
+            if !complete {
+                break;
             }
         }
-        if newly_derived.is_empty() {
+        if round.is_empty() {
             break;
         }
-        for (atom, step) in newly_derived {
-            facts.insert(atom);
+        for (atom, step) in round {
+            facts.entry((atom.pred, atom.args.len())).or_default().insert(atom.args);
             trace.push(step);
-            if facts.len() > 2048 {
-                break;
-            }
+            total += 1;
         }
+        complete &= total <= MAX_FACTS;
     }
 
-    // Match query against full fixed-point fact database
     let mut matches = Vec::new();
-    for f in &facts {
-        if f.pred != query.pred || f.args.len() != query.args.len() {
-            continue;
-        }
-        let mut ok = true;
-        let mut qvars: BTreeMap<String, String> = BTreeMap::new();
-        for (qa, fa) in query.args.iter().zip(f.args.iter()) {
-            if qa == "?" {
-                continue;
-            } else if is_var(qa) {
-                if let Some(prev) = qvars.get(qa) {
-                    if prev != fa {
-                        ok = false;
-                        break;
-                    }
-                } else {
-                    qvars.insert(qa.clone(), fa.clone());
-                }
-            } else if qa != fa {
-                ok = false;
-                break;
+    for tuple in facts.get(&(query.pred.clone(), query.args.len())).into_iter().flatten() {
+        let mut bound: BTreeMap<&str, &str> = BTreeMap::new();
+        let fits = query.args.iter().zip(tuple).all(|(qa, fa)| {
+            if is_var(qa) && !names.contains(qa) {
+                *bound.entry(qa).or_insert(fa) == fa
+            } else {
+                qa == fa
             }
-        }
-        if ok {
-            matches.push(f.fmt_str());
+        });
+        if fits {
+            matches.push(Atom { pred: query.pred.clone(), args: tuple.clone() }.fmt_str());
         }
     }
 
     let proved = !matches.is_empty();
+    let hint = if missing.is_empty() {
+        String::new()
+    } else {
+        format!(" No fact or rule gives: {}. Check the names.", missing.into_iter().collect::<Vec<_>>().join(", "))
+    };
+    let (verdict, summary) = if proved && complete {
+        ("PROVED", format!("Query '{shown_query}' PROVED with {} exact match(es) in {iterations} fixed-point iteration(s).", matches.len()))
+    } else if proved {
+        ("PROVED", format!("Query '{shown_query}' PROVED with {} match(es). The work limit was reached, so there may be more.", matches.len()))
+    } else if complete {
+        ("NOT_DERIVED", format!("Query '{shown_query}' is NOT derivable from the given facts and rules.{hint}"))
+    } else {
+        ("UNKNOWN (TIMEOUT)", format!("The work limit was reached before deriving everything, so '{shown_query}' is UNKNOWN, not refuted."))
+    };
     Ok(DatalogResult {
-        verdict: if proved { "PROVED".into() } else { "NOT_DERIVED".into() },
+        verdict: verdict.into(),
         is_proved: proved,
-        query: query.fmt_str(),
-        summary: if proved {
-            format!("Query '{}' PROVED with {} exact match(es) in {} fixed-point iteration(s).", query.fmt_str(), matches.len(), iterations)
-        } else {
-            format!("Query '{}' is NOT derivable from the given facts and rules.", query.fmt_str())
-        },
+        query: shown_query,
+        summary,
         matches,
         total_facts_derived: trace.len(),
         iterations,

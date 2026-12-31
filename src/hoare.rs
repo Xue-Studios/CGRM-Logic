@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HoareVarSpec {
     pub name: String,
     /// Optional explicit integer values (e.g. `[0, 1]` for bool or `[-5, 0, 5]`).
@@ -25,6 +26,7 @@ pub struct HoareVarSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HoareSpec {
     pub inputs: Vec<HoareVarSpec>,
     #[serde(default)]
@@ -54,7 +56,7 @@ pub struct HoareCounterexample {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HoareResult {
-    pub verdict: String, // "VERIFIED" | "BUG_FOUND" | "VACUOUS_PRECONDITION" | "UNKNOWN_SPACE_EXCEEDED"
+    pub verdict: String, // "VERIFIED" | "BUG_FOUND" | "VACUOUS_PRECONDITION" | "UNKNOWN_SPACE_EXCEEDED" | "UNKNOWN_LOOP_LIMIT"
     pub is_proved: bool,
     pub states_checked: usize,
     pub total_domain_size: u128,
@@ -539,7 +541,12 @@ enum ExecFault {
     ModByZero,
     Overflow,
     AssertionFailed(String),
-    NonTermination(usize),
+    /// The loop came back to exactly the same state, so it never ends.
+    NonTermination,
+    /// The loop was still changing when it reached `max_loop_iters`. That is not a bug.
+    LoopLimit,
+    /// The whole check ran out of steps.
+    OutOfSteps,
     Runtime(String),
 }
 
@@ -610,13 +617,38 @@ fn eval_expr(e: &Expr, env: &BTreeMap<String, i64>) -> Result<i64, ExecFault> {
     }
 }
 
+/// Statements and loop rounds that one check may run. It counts work, not seconds,
+/// so the same request gets the same answer on every machine.
+const MAX_STEPS: usize = 40_000_000;
+
+/// Every variable must be known before running: an unknown one used to make the
+/// condition count as false, and those inputs were left out without a word.
+fn check_names(e: &Expr, known: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    match e {
+        Expr::Num(_) => Ok(()),
+        Expr::Var(v) if known(v) => Ok(()),
+        Expr::Var(v) => Err(format!("'{v}' is not one of the inputs.")),
+        Expr::UnaryNeg(a) | Expr::UnaryNot(a) => check_names(a, known),
+        Expr::Call(_, args) => args.iter().try_for_each(|a| check_names(a, known)),
+        Expr::Bin(_, a, b) => check_names(a, known).and_then(|()| check_names(b, known)),
+        Expr::IfExpr { cond, then_e, else_e } => {
+            [cond, then_e, else_e].into_iter().try_for_each(|x| check_names(x, known))
+        }
+    }
+}
+
 fn exec_block(
     stmts: &[Stmt],
     env: &mut BTreeMap<String, i64>,
     max_loop_iters: usize,
+    steps: &mut usize,
     mut trace: Option<&mut Vec<String>>,
 ) -> Result<Option<i64>, ExecFault> {
     for st in stmts {
+        *steps += 1;
+        if *steps > MAX_STEPS {
+            return Err(ExecFault::OutOfSteps);
+        }
         match st {
             Stmt::Assign { name, expr } => {
                 let v = eval_expr(expr, env)?;
@@ -635,19 +667,28 @@ fn exec_block(
                     }
                 }
                 let branch = if c { then_body } else { else_body };
-                let ret = exec_block(branch, env, max_loop_iters, trace.as_deref_mut())?;
+                let ret = exec_block(branch, env, max_loop_iters, steps, trace.as_deref_mut())?;
                 if ret.is_some() {
                     return Ok(ret);
                 }
             }
             Stmt::While { cond, body } => {
                 let mut iters = 0usize;
+                let mut seen: Option<BTreeMap<String, i64>> = None;
                 while eval_expr(cond, env)? != 0 {
-                    iters += 1;
-                    if iters > max_loop_iters {
-                        return Err(ExecFault::NonTermination(max_loop_iters));
+                    // The program has no other input, so the same state twice means forever.
+                    if seen.as_ref() == Some(env) {
+                        return Err(ExecFault::NonTermination);
                     }
-                    let ret = exec_block(body, env, max_loop_iters, trace.as_deref_mut())?;
+                    if iters.is_power_of_two() {
+                        seen = Some(env.clone());
+                    }
+                    iters += 1;
+                    *steps += 1;
+                    if iters > max_loop_iters {
+                        return Err(ExecFault::LoopLimit);
+                    }
+                    let ret = exec_block(body, env, max_loop_iters, steps, trace.as_deref_mut())?;
                     if ret.is_some() {
                         return Ok(ret);
                     }
@@ -690,7 +731,7 @@ fn expand_domain(v: &HoareVarSpec) -> Result<Vec<i64>, String> {
     if max < min {
         return Err(format!("Input '{}' has max ({max}) < min ({min}).", v.name));
     }
-    if (max - min) > 2000 {
+    if i128::from(max) - i128::from(min) > 2000 {
         return Err(format!("Input '{}' range span exceeds 2000 per variable.", v.name));
     }
     Ok((min..=max).collect())
@@ -717,6 +758,16 @@ fn boundary_subset(dom: &[i64]) -> Vec<i64> {
     picks
 }
 
+enum StateCheck {
+    /// The preconditions do not hold for this input.
+    Skipped,
+    Passed,
+    Bug(Box<HoareCounterexample>),
+    LoopLimit(BTreeMap<String, i64>),
+    OutOfSteps,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn test_single_state(
     names: &[String],
     vals: &[i64],
@@ -724,11 +775,9 @@ fn test_single_state(
     prog: &[Stmt],
     ens_exprs: &[(String, Expr)],
     max_loop_iters: usize,
+    steps: &mut usize,
     record_trace: bool,
-) -> Result<Option<HoareCounterexample>, bool> {
-    // Returns Err(false) if preconditions did not hold (skipped),
-    // Ok(None) if verified OK for this input,
-    // Ok(Some(cex)) if a bug was found!
+) -> Result<StateCheck, String> {
     let mut init_inputs = BTreeMap::new();
     let mut env = BTreeMap::new();
     for (name, &val) in names.iter().zip(vals.iter()) {
@@ -739,9 +788,13 @@ fn test_single_state(
 
     for re in req_exprs {
         match eval_expr(re, &env) {
-            Ok(0) => return Err(false),
+            Ok(0) => return Ok(StateCheck::Skipped),
             Ok(_) => {}
-            Err(_) => return Err(false),
+            Err(fault) => {
+                return Err(format!(
+                    "A precondition can't be evaluated on inputs {init_inputs:?} ({fault:?}). Guard it, for example 'x != 0 && 10 / x > 1'."
+                ))
+            }
         }
     }
 
@@ -750,30 +803,34 @@ fn test_single_state(
         prog,
         &mut env,
         max_loop_iters,
+        steps,
         if record_trace { Some(&mut trace) } else { None },
     );
 
     match exec_res {
+        Err(ExecFault::LoopLimit) => Ok(StateCheck::LoopLimit(init_inputs)),
+        Err(ExecFault::OutOfSteps) => Ok(StateCheck::OutOfSteps),
         Err(fault) => {
             if !record_trace {
-                return test_single_state(names, vals, req_exprs, prog, ens_exprs, max_loop_iters, true);
+                return test_single_state(names, vals, req_exprs, prog, ens_exprs, max_loop_iters, steps, true);
             }
             let (kind, msg) = match fault {
                 ExecFault::DivByZero => ("DIV_BY_ZERO", "Division by zero reached during execution.".into()),
                 ExecFault::ModByZero => ("MOD_BY_ZERO", "Modulo by zero reached during execution.".into()),
                 ExecFault::Overflow => ("INTEGER_OVERFLOW", "Checked 64-bit integer overflow reached.".into()),
                 ExecFault::AssertionFailed(s) => ("ASSERTION_FAILED", format!("Internal assertion failed: {s}")),
-                ExecFault::NonTermination(k) => ("NON_TERMINATION", format!("Loop exceeded max_loop_iters={k} (possible infinite loop).")),
+                ExecFault::NonTermination => ("NON_TERMINATION", "The loop returns to the same state, so it never ends.".into()),
+                ExecFault::LoopLimit | ExecFault::OutOfSteps => unreachable!("handled above"),
                 ExecFault::Runtime(s) => ("RUNTIME_ERROR", s),
             };
-            Ok(Some(HoareCounterexample {
+            Ok(StateCheck::Bug(Box::new(HoareCounterexample {
                 kind: kind.into(),
                 violated_contract: msg,
                 inputs: init_inputs,
                 final_state: env,
                 return_value: None,
                 trace,
-            }))
+            })))
         }
         Ok(ret_val) => {
             for (raw, ee) in ens_exprs {
@@ -781,33 +838,33 @@ fn test_single_state(
                     Ok(v) if v != 0 => {}
                     Ok(_) => {
                         if !record_trace {
-                            return test_single_state(names, vals, req_exprs, prog, ens_exprs, max_loop_iters, true);
+                            return test_single_state(names, vals, req_exprs, prog, ens_exprs, max_loop_iters, steps, true);
                         }
-                        return Ok(Some(HoareCounterexample {
+                        return Ok(StateCheck::Bug(Box::new(HoareCounterexample {
                             kind: "POSTCONDITION_VIOLATED".into(),
                             violated_contract: raw.clone(),
                             inputs: init_inputs,
                             final_state: env,
                             return_value: ret_val,
                             trace,
-                        }));
+                        })));
                     }
                     Err(fault) => {
                         if !record_trace {
-                            return test_single_state(names, vals, req_exprs, prog, ens_exprs, max_loop_iters, true);
+                            return test_single_state(names, vals, req_exprs, prog, ens_exprs, max_loop_iters, steps, true);
                         }
-                        return Ok(Some(HoareCounterexample {
+                        return Ok(StateCheck::Bug(Box::new(HoareCounterexample {
                             kind: "POSTCONDITION_EVAL_ERROR".into(),
                             violated_contract: format!("{raw} ({fault:?})"),
                             inputs: init_inputs,
                             final_state: env,
                             return_value: ret_val,
                             trace,
-                        }));
+                        })));
                     }
                 }
             }
-            Ok(None)
+            Ok(StateCheck::Passed)
         }
     }
 }
@@ -823,7 +880,10 @@ pub fn verify_hoare(spec: &HoareSpec) -> Result<HoareResult, String> {
     let names: Vec<String> = spec.inputs.iter().map(|v| v.name.clone()).collect();
     let mut domains: Vec<Vec<i64>> = Vec::with_capacity(spec.inputs.len());
     let mut total_space: u128 = 1;
-    for v in &spec.inputs {
+    for (i, v) in spec.inputs.iter().enumerate() {
+        if spec.inputs[..i].iter().any(|w| w.name == v.name) {
+            return Err(format!("Input '{}' appears twice. Give each input once.", v.name));
+        }
         let d = expand_domain(v)?;
         total_space = total_space.saturating_mul(d.len() as u128);
         domains.push(d);
@@ -834,6 +894,10 @@ pub fn verify_hoare(spec: &HoareSpec) -> Result<HoareResult, String> {
         .iter()
         .map(|s| parse_expr_str(s).map_err(|e| format!("Precondition '{s}' error: {e}")))
         .collect::<Result<_, _>>()?;
+    let is_input = |v: &str| names.iter().any(|n| n == v.strip_prefix("old_").unwrap_or(v) || n == v);
+    for (e, raw) in req_exprs.iter().zip(&spec.requires) {
+        check_names(e, &is_input).map_err(|m| format!("Precondition '{raw}': {m}"))?;
+    }
     let prog = parse_program(&spec.program)?;
     let ens_exprs: Vec<(String, Expr)> = spec
         .ensures
@@ -855,23 +919,34 @@ pub fn verify_hoare(spec: &HoareSpec) -> Result<HoareResult, String> {
     let mut idx = vec![0usize; active_domains.len()];
     let mut cur_vals = vec![0i64; active_domains.len()];
     let mut states_checked = 0usize;
+    let mut steps = 0usize;
+    let mut loop_limit: Option<BTreeMap<String, i64>> = None;
+    let mut out_of_steps = false;
 
     loop {
         for (i, &pos) in idx.iter().enumerate() {
             cur_vals[i] = active_domains[i][pos];
         }
 
-        if let Ok(maybe_cex) = test_single_state(
+        let check = test_single_state(
             &names,
             &cur_vals,
             &req_exprs,
             &prog,
             &ens_exprs,
             max_loop_iters,
+            &mut steps,
             false,
-        ) {
+        )?;
+        if matches!(check, StateCheck::OutOfSteps) {
+            out_of_steps = true;
+            break;
+        }
+        if !matches!(check, StateCheck::Skipped) {
             states_checked += 1;
-            if let Some(cex) = maybe_cex {
+            if let StateCheck::LoopLimit(inputs) = check {
+                loop_limit.get_or_insert(inputs);
+            } else if let StateCheck::Bug(cex) = check {
                 return Ok(HoareResult {
                     verdict: "BUG_FOUND".into(),
                     is_proved: false,
@@ -884,7 +959,7 @@ pub fn verify_hoare(spec: &HoareSpec) -> Result<HoareResult, String> {
                         "{}: '{}' violated on inputs {:?} (found after {} valid state(s)).",
                         cex.kind, cex.violated_contract, cex.inputs, states_checked
                     ),
-                    counterexample: Some(cex),
+                    counterexample: Some(*cex),
                 });
             }
             if states_checked >= max_states {
@@ -909,7 +984,23 @@ pub fn verify_hoare(spec: &HoareSpec) -> Result<HoareResult, String> {
         }
     }
 
-    if states_checked == 0 {
+    if let Some(inputs) = loop_limit {
+        return Ok(HoareResult {
+            verdict: "UNKNOWN_LOOP_LIMIT".into(),
+            is_proved: false,
+            states_checked,
+            total_domain_size: total_space,
+            exhaustive: false,
+            requires_count: spec.requires.len(),
+            ensures_count: spec.ensures.len(),
+            counterexample: None,
+            summary: format!(
+                "A loop did not finish in {max_loop_iters} rounds on inputs {inputs:?} -> UNKNOWN (it may need more rounds or never end). Raise max_loop_iters (up to 4096) or use smaller inputs."
+            ),
+        });
+    }
+
+    if states_checked == 0 && exhaustive && !out_of_steps {
         return Ok(HoareResult {
             verdict: "VACUOUS_PRECONDITION".into(),
             is_proved: false,
@@ -923,7 +1014,7 @@ pub fn verify_hoare(spec: &HoareSpec) -> Result<HoareResult, String> {
         });
     }
 
-    if !exhaustive {
+    if !exhaustive || out_of_steps {
         return Ok(HoareResult {
             verdict: "UNKNOWN_SPACE_EXCEEDED".into(),
             is_proved: false,
@@ -933,9 +1024,11 @@ pub fn verify_hoare(spec: &HoareSpec) -> Result<HoareResult, String> {
             requires_count: spec.requires.len(),
             ensures_count: spec.ensures.len(),
             counterexample: None,
-            summary: format!(
-                "No bug found in {states_checked} boundary states, but full domain ({total_space}) exceeds exhaustive limit ({max_states}) -> UNKNOWN (NOT exhaustively proved)."
-            ),
+            summary: if out_of_steps {
+                format!("No bug found in {states_checked} of {total_space} states before the work limit -> UNKNOWN (NOT exhaustively proved). Use smaller input ranges.")
+            } else {
+                format!("No bug found in {states_checked} boundary states, but full domain ({total_space}) exceeds exhaustive limit ({max_states}) -> UNKNOWN (NOT exhaustively proved).")
+            },
         });
     }
 
