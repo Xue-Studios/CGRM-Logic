@@ -248,8 +248,8 @@ fn every_answer_has_one_status() {
     let cases: Vec<(String, &str, Status)> = vec![
         (r#"{"kind":"sat","formula":"p"}"#.into(), "SAT", Yes),
         (r#"{"kind":"sat","formula":"p && !p"}"#.into(), "UNSAT", No),
-        (r#"{"kind":"tautology","formula":"p || !p"}"#.into(), "VALID", Yes),
-        (r#"{"kind":"tautology","formula":"p"}"#.into(), "INVALID", No),
+        (r#"{"kind":"tautology","formula":"p || !p"}"#.into(), "PROVED", Yes),
+        (r#"{"kind":"tautology","formula":"p"}"#.into(), "REFUTED", No),
         (r#"{"kind":"equivalent","lhs":"p","rhs":"!!p"}"#.into(), "EQUIVALENT", Yes),
         (r#"{"kind":"equivalent","lhs":"p","rhs":"q"}"#.into(), "NOT_EQUIVALENT", No),
         (r#"{"kind":"entails","premises":["p"],"conclusion":"p"}"#.into(), "VALID", Yes),

@@ -89,7 +89,7 @@ impl Status {
         match verdict {
             "SAT" | "SAT (UNPROVED_UNIQUENESS)" | "UNIQUE_SOLUTION" | "VALID" | "VALID (PROVED)" | "EQUIVALENT"
             | "PROVED" | "SHORTEST_PATH" | "ACYCLIC_DAG" | "THEORY_VERIFIED" | "VERIFIED" => Self::Yes,
-            "UNSAT" | "INVALID" | "INVALID (FALLACY)" | "NOT_EQUIVALENT" | "NOT_DERIVED" | "NO_PATH"
+            "UNSAT" | "REFUTED" | "INVALID" | "INVALID (FALLACY)" | "NOT_EQUIVALENT" | "NOT_DERIVED" | "NO_PATH"
             | "CYCLE_DETECTED" | "THEOREM_REFUTED" | "BUG_FOUND" => Self::No,
             "VACUOUS_EXPLOSION" | "INCONSISTENT_AXIOMS" | "VACUOUS_PRECONDITION" => Self::Contradictory,
             _ => Self::Undecided,
