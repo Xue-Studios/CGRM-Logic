@@ -288,3 +288,78 @@ fn a_theory_with_nothing_to_prove_does_not_say_verified() {
     let LogicOutcome::Theory(t) = r.outcome else { panic!() };
     assert!(!t.summary.contains("VERIFIED"), "{}", t.summary);
 }
+
+/// Second round: requests written in the dialect of another language, which used to get
+/// a confident wrong answer. Each one is now either read as meant or refused.
+#[test]
+fn a_program_in_another_dialect_is_read_as_meant_or_refused() {
+    let x = r#"{"name":"x","min":0,"max":9}"#;
+    let xy = r#"{"name":"x","min":0,"max":9},{"name":"y","min":0,"max":9}"#;
+    // Rust's assert! was read as a negated assert.
+    assert_eq!(verdict(&program(x, "", "assert!(x >= 0); return x;", "result == x")), "VERIFIED");
+    // Python's `not` covers the whole comparison.
+    assert_eq!(verdict(&program(xy, "", "let r = 0; if (not x == y) { r = 1; } return r;", "(x != y) -> result == 1")), "VERIFIED");
+    assert_eq!(verdict(&program(x, "", "let r = 0; if (x > 2) && (x < 5) { r = 1; } return r;", "result <= 1")), "VERIFIED");
+    // Python's `//` divides; as a comment it hid the rest of the line.
+    rejects(&program(x, "", "let q = x // 2\nreturn q", "result == x"), "//");
+    assert_eq!(verdict(&program(x, "", "let q = x; // a comment\nreturn q;", "result == x")), "VERIFIED");
+    // In Rust and JS the inner `let` is another variable.
+    rejects(&program(x, "", "let r = 0; if (x > 5) { let r = 1; } return r;", "result == 0"), "let");
+}
+
+#[test]
+fn a_mistake_in_the_request_is_not_a_bug_in_the_program() {
+    let x = r#"{"name":"x","min":0,"max":9}"#;
+    rejects(&program(x, "", "return x;", "reslt == x"), "reslt");
+    rejects(&program(x, "", "return x + y;", "result >= x"), "y");
+    rejects(&program(x, "", "return pow(x, 2);", "result >= x"), "pow");
+    rejects(&program(x, "", "let old_x = 99; return x;", "old_x == 99"), "old_x");
+    rejects(&program(x, "", "return x;", "10 / x >= 0"), "x");
+}
+
+#[test]
+fn names_that_differ_by_a_slip_are_said_and_not_answered() {
+    assert_eq!(verdict(&deduce(&["parent(ana, luis)"], &["is_parent(X) :- parent(X, _Y)"], "is_parent(ana)")), "PROVED");
+    assert_eq!(verdict(&deduce(&["likes('ana', 'pizza')"], &[], "likes(ana, pizza)")), "PROVED");
+    rejects(&deduce(&["member(Ana, devops)"], &[], "member(ana, devops)"), "Ana");
+    rejects(&deduce(&["Parent(ana, luis)"], &["anc(X, Y) :- parent(X, Y)"], "anc(ana, luis)"), "Parent");
+    rejects(&deduce(&["child(a, m)", "child(b, m)"], &["sib(X, Y) :- child(X, M), child(Y, M), neq(X, Y)"], "sib(a, b)"), "neq");
+    rejects(&deduce(&["parent(ana, luis)"], &["anc(X, Y) :- parnt(X, Y)"], "anc(ana, luis)"), "parnt");
+    // Two relations that differ in a digit are two relations.
+    assert_eq!(verdict(&deduce(&["edge1(a, b)", "edge2(b, c)"], &["p(X, Z) :- edge1(X, Y), edge2(Y, Z)"], "p(a, c)")), "PROVED");
+    rejects(r#"{"kind":"entails","premises":["Rain -> Wet","Rain"],"conclusion":"wet"}"#, "wet");
+    let r = ask(r#"{"kind":"entails","premises":["rain -> wet","rain"],"conclusion":"weet"}"#).unwrap();
+    let LogicOutcome::Prop(p) = r.outcome else { panic!() };
+    assert!(p.summary.contains("weet"), "{}", p.summary);
+}
+
+#[test]
+fn an_ignored_field_or_a_number_as_a_name_is_an_error() {
+    rejects(r#"{"kind":"sat","formula":"p","premises":["!p"]}"#, "premises");
+    rejects(r#"{"kind":"entails","premises":["p"],"conclusion":"p","formula":"!p"}"#, "formula");
+    let csp = |names: [&str; 2], group: &str| {
+        let [a, b] = names;
+        format!(r#"{{"kind":"csp","csp":{{"variables":[{{"name":"{a}","domain":[1,2]}},{{"name":"{b}","domain":[1,2]}}],"all_different":[[{group}]],"constraints":[]}}}}"#)
+    };
+    rejects(&csp(["1", "2"], r#""1","2""#), "letter");
+    rejects(&csp(["A", "B"], r#""A","A""#), "twice");
+    rejects(r#"{"kind":"graph","graph":{"nodes":["a","b","c"],"edges":[{"from":"a","to":"b","weight":1e308},{"from":"b","to":"c","weight":1e308}],"start":"a","end":"c"}}"#, "weights");
+}
+
+#[test]
+fn a_sheet_can_be_drawn_with_accents_anywhere() {
+    let long = "Comprobación de la extensión según las reglas de Íñigo Núñez y su compañía".repeat(3);
+    for skip in 0..4 {
+        let name: String = "ñ".repeat(20 + skip);
+        for json in [
+            format!(r#"{{"title":"{}","kind":"sat","formula":"{name} && !{name}"}}"#, &long.chars().skip(skip).collect::<String>()),
+            format!(r#"{{"kind":"deduce","datalog":{{"facts":["{name}({name}, {name})"],"rules":["{name}2(X) :- {name}(X, Y)"],"query":"{name}2(?)"}}}}"#),
+            format!(r#"{{"kind":"graph","graph":{{"nodes":["{name}","b"],"edges":[{{"from":"{name}","to":"b"}}]}}}}"#),
+        ] {
+            let spec = serde_json::from_str(&json).unwrap();
+            if let Ok(report) = solve_logic(&spec) {
+                cgrm_logic::render_proof_sheet_png(&spec, &report).unwrap();
+            }
+        }
+    }
+}

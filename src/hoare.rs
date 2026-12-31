@@ -7,7 +7,7 @@
 //! counterexample input + execution trace on the very first bug, or `UNKNOWN (SPACE_EXCEEDED)`
 //! if the domain exceeds the exhaustive budget (NEVER falsely claims `VERIFIED`!).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -105,6 +105,8 @@ enum Tok {
     And,
     Or,
     Not,
+    /// The word `not`, as in Python: looser than a comparison, so `not x == y` is `!(x == y)`.
+    NotWord,
     Implies,
     Eof,
 }
@@ -124,6 +126,10 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         }
         let rest = &src[i..];
         if rest.starts_with("//") {
+            // In Python `a // b` divides, and as a comment it would drop the rest of the line.
+            if matches!(out.last(), Some(Tok::Ident(_) | Tok::Num(_) | Tok::RParen | Tok::True | Tok::False)) {
+                return Err("'//' right after a value: for a division write '/', and before a comment end the statement with ';'.".into());
+            }
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -177,13 +183,19 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     "if" => out.push(Tok::If),
                     "else" => out.push(Tok::Else),
                     "while" => out.push(Tok::While),
-                    "assert" => out.push(Tok::Assert),
+                    "assert" => {
+                        out.push(Tok::Assert);
+                        // Rust writes `assert!(...)`. That mark is part of the name, not a negation.
+                        if bytes.get(i) == Some(&b'!') && bytes.get(i + 1) == Some(&b'(') {
+                            i += 1;
+                        }
+                    }
                     "return" => out.push(Tok::Return),
                     "true" => out.push(Tok::True),
                     "false" => out.push(Tok::False),
                     "and" => out.push(Tok::And),
                     "or" => out.push(Tok::Or),
-                    "not" => out.push(Tok::Not),
+                    "not" => out.push(Tok::NotWord),
                     _ => out.push(Tok::Ident(w.to_string())),
                 }
             }
@@ -214,7 +226,8 @@ enum BinOp {
 
 #[derive(Debug, Clone)]
 enum Stmt {
-    Assign { name: String, expr: Expr },
+    /// `new` marks a `let`.
+    Assign { name: String, expr: Expr, new: bool },
     If { cond: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
     While { cond: Expr, body: Vec<Stmt> },
     Assert { cond: Expr, raw: String },
@@ -284,14 +297,11 @@ impl Parser {
                 self.expect(&Tok::Assign)?;
                 let expr = self.parse_expr()?;
                 if matches!(self.peek(), Tok::Semi) { self.eat(); }
-                Ok(Stmt::Assign { name, expr })
+                Ok(Stmt::Assign { name, expr, new: true })
             }
             Tok::If => {
                 self.eat();
-                let has_paren = matches!(self.peek(), Tok::LParen);
-                if has_paren { self.eat(); }
                 let cond = self.parse_expr()?;
-                if has_paren { self.expect(&Tok::RParen)?; }
                 let then_body = self.parse_block()?;
                 let else_body = if matches!(self.peek(), Tok::Else) {
                     self.eat();
@@ -307,19 +317,13 @@ impl Parser {
             }
             Tok::While => {
                 self.eat();
-                let has_paren = matches!(self.peek(), Tok::LParen);
-                if has_paren { self.eat(); }
                 let cond = self.parse_expr()?;
-                if has_paren { self.expect(&Tok::RParen)?; }
                 let body = self.parse_block()?;
                 Ok(Stmt::While { cond, body })
             }
             Tok::Assert => {
                 self.eat();
-                let has_paren = matches!(self.peek(), Tok::LParen);
-                if has_paren { self.eat(); }
                 let cond = self.parse_expr()?;
-                if has_paren { self.expect(&Tok::RParen)?; }
                 if matches!(self.peek(), Tok::Semi) { self.eat(); }
                 Ok(Stmt::Assert { cond, raw: "assert(...)".into() })
             }
@@ -334,7 +338,7 @@ impl Parser {
                 self.expect(&Tok::Assign)?;
                 let expr = self.parse_expr()?;
                 if matches!(self.peek(), Tok::Semi) { self.eat(); }
-                Ok(Stmt::Assign { name, expr })
+                Ok(Stmt::Assign { name, expr, new: false })
             }
             other => Err(format!("Unexpected token {other:?} at start of statement.")),
         };
@@ -364,13 +368,26 @@ impl Parser {
         Ok(lhs)
     }
     fn parse_and(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_cmp()?;
+        let mut lhs = self.parse_not_word()?;
         while matches!(self.peek(), Tok::And) {
             self.eat();
-            let rhs = self.parse_cmp()?;
+            let rhs = self.parse_not_word()?;
             lhs = Expr::Bin(BinOp::And, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
+    }
+    fn parse_not_word(&mut self) -> Result<Expr, String> {
+        if !matches!(self.peek(), Tok::NotWord) {
+            return self.parse_cmp();
+        }
+        self.eat();
+        self.depth += 1;
+        if self.depth > 64 {
+            return Err("Expression nesting depth exceeded.".into());
+        }
+        let inner = self.parse_not_word()?;
+        self.depth -= 1;
+        Ok(Expr::UnaryNot(Box::new(inner)))
     }
     fn parse_cmp(&mut self) -> Result<Expr, String> {
         let lhs = self.parse_add()?;
@@ -456,10 +473,7 @@ impl Parser {
             Tok::If => {
                 // Rust-style inline conditional expression: `if (cond) { expr1 } else { expr2 }`
                 self.eat();
-                let has_paren = matches!(self.peek(), Tok::LParen);
-                if has_paren { self.eat(); }
                 let cond = self.parse_expr()?;
-                if has_paren { self.expect(&Tok::RParen)?; }
                 self.expect(&Tok::LBrace)?;
                 let then_e = self.parse_expr()?;
                 if matches!(self.peek(), Tok::Semi) { self.eat(); }
@@ -627,14 +641,82 @@ fn check_names(e: &Expr, known: &dyn Fn(&str) -> bool) -> Result<(), String> {
     match e {
         Expr::Num(_) => Ok(()),
         Expr::Var(v) if known(v) => Ok(()),
-        Expr::Var(v) => Err(format!("'{v}' is not one of the inputs.")),
+        Expr::Var(v) => Err(format!("'{v}' is not known there. Add it to 'inputs', or check its name.")),
         Expr::UnaryNeg(a) | Expr::UnaryNot(a) => check_names(a, known),
-        Expr::Call(_, args) => args.iter().try_for_each(|a| check_names(a, known)),
+        Expr::Call(name, args) => {
+            if !matches!((name.to_ascii_lowercase().as_str(), args.len()), ("abs", 1) | ("min" | "max", 2)) {
+                return Err(format!(
+                    "there is no function '{name}' with {} argument(s). Only abs(x), min(a, b) and max(a, b); write the rest out.",
+                    args.len()
+                ));
+            }
+            args.iter().try_for_each(|a| check_names(a, known))
+        }
         Expr::Bin(_, a, b) => check_names(a, known).and_then(|()| check_names(b, known)),
         Expr::IfExpr { cond, then_e, else_e } => {
             [cond, then_e, else_e].into_iter().try_for_each(|x| check_names(x, known))
         }
     }
+}
+
+/// Names that a program gives a value to, in any branch.
+fn assigned(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for st in stmts {
+        match st {
+            Stmt::Assign { name, .. } => {
+                out.insert(name.clone());
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                assigned(then_body, out);
+                assigned(else_body, out);
+            }
+            Stmt::While { body, .. } => assigned(body, out),
+            Stmt::Assert { .. } | Stmt::Return(_) => {}
+        }
+    }
+}
+
+fn returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|st| match st {
+        Stmt::Return(_) => true,
+        Stmt::If { then_body, else_body, .. } => returns(then_body) || returns(else_body),
+        Stmt::While { body, .. } => returns(body),
+        Stmt::Assign { .. } | Stmt::Assert { .. } => false,
+    })
+}
+
+/// Mistakes of the request, found before running it. Running it would blame the program:
+/// a name or a function that this checker does not know came out as `BUG_FOUND`.
+fn check_stmts(stmts: &[Stmt], inputs: &[String], known: &dyn Fn(&str) -> bool, outer: &BTreeSet<String>) -> Result<(), String> {
+    let mut here = outer.clone();
+    here.extend(inputs.iter().cloned());
+    for st in stmts {
+        match st {
+            Stmt::Assign { name, expr, new } => {
+                check_names(expr, known)?;
+                if name.strip_prefix("old_").is_some_and(|n| inputs.iter().any(|i| i == n)) {
+                    return Err(format!("'{name}' is the value of an input before the program runs, so it can't be changed. Use another name."));
+                }
+                if *new && outer.contains(name) {
+                    return Err(format!(
+                        "'let {name}' inside a block makes a new variable in Rust and JavaScript and leaves the outer '{name}' as it was. Write '{name} = ...' to change the outer one, or use another name."
+                    ));
+                }
+                here.insert(name.clone());
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                check_names(cond, known)?;
+                check_stmts(then_body, inputs, known, &here)?;
+                check_stmts(else_body, inputs, known, &here)?;
+            }
+            Stmt::While { cond, body } => {
+                check_names(cond, known)?;
+                check_stmts(body, inputs, known, &here)?;
+            }
+            Stmt::Assert { cond: expr, .. } | Stmt::Return(expr) => check_names(expr, known)?,
+        }
+    }
+    Ok(())
 }
 
 fn exec_block(
@@ -650,7 +732,7 @@ fn exec_block(
             return Err(ExecFault::OutOfSteps);
         }
         match st {
-            Stmt::Assign { name, expr } => {
+            Stmt::Assign { name, expr, .. } => {
                 let v = eval_expr(expr, env)?;
                 env.insert(name.clone(), v);
                 if let Some(ref mut tr) = trace {
@@ -849,6 +931,11 @@ fn test_single_state(
                             trace,
                         })));
                     }
+                    Err(fault @ (ExecFault::DivByZero | ExecFault::ModByZero | ExecFault::Overflow)) => {
+                        return Err(format!(
+                            "Postcondition '{raw}' can't be evaluated on inputs {init_inputs:?} ({fault:?}). That is not a bug of the program: guard it, for example 'b != 0 -> result == a / b'."
+                        ));
+                    }
                     Err(fault) => {
                         if !record_trace {
                             return test_single_state(names, vals, req_exprs, prog, ens_exprs, max_loop_iters, steps, true);
@@ -884,6 +971,12 @@ pub fn verify_hoare(spec: &HoareSpec) -> Result<HoareResult, String> {
         if spec.inputs[..i].iter().any(|w| w.name == v.name) {
             return Err(format!("Input '{}' appears twice. Give each input once.", v.name));
         }
+        if v.name == "result" || v.name.strip_prefix("old_").is_some_and(|n| spec.inputs.iter().any(|w| w.name == n)) {
+            return Err(format!("An input can't be called '{}': the postconditions use that name for something else.", v.name));
+        }
+        if !matches!(lex(&v.name)?.as_slice(), [Tok::Ident(_), Tok::Eof]) {
+            return Err(format!("Input '{}' is not a valid name. Use letters, digits and _, and start with a letter.", v.name));
+        }
         let d = expand_domain(v)?;
         total_space = total_space.saturating_mul(d.len() as u128);
         domains.push(d);
@@ -904,6 +997,16 @@ pub fn verify_hoare(spec: &HoareSpec) -> Result<HoareResult, String> {
         .iter()
         .map(|s| Ok((s.clone(), parse_expr_str(s).map_err(|e| format!("Postcondition '{s}' error: {e}"))?)))
         .collect::<Result<_, String>>()?;
+    let mut set = BTreeSet::new();
+    assigned(&prog, &mut set);
+    check_stmts(&prog, &names, &|v| is_input(v) || set.contains(v), &BTreeSet::new()).map_err(|m| format!("Program: {m}"))?;
+    let has_result = returns(&prog) || set.contains("result");
+    for (raw, e) in &ens_exprs {
+        check_names(e, &|v| is_input(v) || set.contains(v) || v == "result").map_err(|m| format!("Postcondition '{raw}': {m}"))?;
+        if !has_result && check_names(e, &|v| v != "result").is_err() {
+            return Err(format!("Postcondition '{raw}' uses 'result', but the program never returns a value."));
+        }
+    }
 
     let max_states = spec.max_states.clamp(100, 1_000_000);
     let max_loop_iters = spec.max_loop_iters.clamp(1, 4096);

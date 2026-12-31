@@ -326,6 +326,20 @@ pub fn collect_vars(f: &Formula, out: &mut BTreeSet<String>) {
     }
 }
 
+/// `Wet` and `wet` are two variables, so an argument that mixes them is refuted for its
+/// spelling. Nobody means that: it is said instead of answered.
+pub fn check_spelling<'a>(names: impl IntoIterator<Item = &'a String>, what: &str) -> Result<(), String> {
+    let mut seen: BTreeMap<String, &String> = BTreeMap::new();
+    for name in names {
+        if let Some(other) = seen.insert(name.to_lowercase(), name) {
+            if other != name {
+                return Err(format!("'{other}' and '{name}' would be two different {what}. Write them the same way, or give them clearly different names."));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn eval_formula(f: &Formula, env: &BTreeMap<String, bool>) -> bool {
     match f {
         Formula::Const(b) => *b,
@@ -672,6 +686,7 @@ pub fn run_sat(formula_str: &str) -> Result<PropResult, String> {
     let f = parse_formula(formula_str)?;
     let mut vset = BTreeSet::new();
     collect_vars(&f, &mut vset);
+    check_spelling(&vset, "variables")?;
     let vars: Vec<String> = vset.into_iter().collect();
     let (status, steps) = solve_sat(&f, &vars);
     let (rows, total, sat_cnt) = build_truth_preview(&vars, &f, None, None);
@@ -714,6 +729,7 @@ pub fn run_tautology(formula_str: &str) -> Result<PropResult, String> {
     let f = parse_formula(formula_str)?;
     let mut vset = BTreeSet::new();
     collect_vars(&f, &mut vset);
+    check_spelling(&vset, "variables")?;
     let vars: Vec<String> = vset.into_iter().collect();
     let neg = Formula::Not(Box::new(f.clone()));
     let (status, steps) = solve_sat(&neg, &vars);
@@ -762,6 +778,7 @@ pub fn run_equivalent(lhs_str: &str, rhs_str: &str) -> Result<PropResult, String
     let mut vset = BTreeSet::new();
     collect_vars(&a, &mut vset);
     collect_vars(&b, &mut vset);
+    check_spelling(&vset, "variables")?;
     let vars: Vec<String> = vset.into_iter().collect();
 
     let iff = Formula::Iff(Box::new(a.clone()), Box::new(b.clone()));
@@ -825,7 +842,11 @@ pub fn run_entails(premises_str: &[String], conclusion_str: &str) -> Result<Prop
         premises.push(pf);
     }
     let conc = parse_formula(conclusion_str)?;
+    let known = vset.clone();
     collect_vars(&conc, &mut vset);
+    check_spelling(&vset, "variables")?;
+    let loose: Vec<&str> = vset.difference(&known).map(String::as_str).collect();
+    let hint = if loose.is_empty() { String::new() } else { format!(" No premise mentions: {}. Check the names.", loose.join(", ")) };
     let vars: Vec<String> = vset.into_iter().collect();
 
     // Conjunction of all premises
@@ -901,7 +922,7 @@ pub fn run_entails(premises_str: &[String], conclusion_str: &str) -> Result<Prop
         is_proved: valid,
         variables: vars,
         dpll_steps: steps,
-        summary: summary.into(),
+        summary: if valid { summary.into() } else { format!("{summary}{hint}") },
         witness_or_counterexample: cex,
         counterexample_detail: detail,
         truth_table_preview: rows,

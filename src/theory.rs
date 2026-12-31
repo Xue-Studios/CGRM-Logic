@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::prop::{collect_vars, join_all, parse_formula, solve_sat, Formula, SatStatus};
+use crate::prop::{check_spelling, collect_vars, join_all, parse_formula, solve_sat, Formula, SatStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +132,16 @@ pub fn verify_theory(spec: &TheorySpec) -> Result<TheoryResult, String> {
     let axiom_formulas: Vec<Formula> = parsed_axioms.iter().map(|(_, f)| f.clone()).collect();
     let ax_vars = vars_of(&axiom_formulas);
     let ax_conj = conjoin(&axiom_formulas);
+
+    // Read the goals now, so that a mistake in them is said before anything is answered.
+    let mut all_vars: BTreeSet<String> = ax_vars.iter().cloned().collect();
+    for goal in spec.lemmas.iter().chain(&spec.theorems) {
+        let f = parse_formula(&goal.statement).map_err(|e| format!("Goal '{}' parse error: {e}", goal.id))?;
+        collect_vars(&f, &mut all_vars);
+    }
+    check_spelling(&all_vars, "variables")?;
+    let loose: Vec<&str> = all_vars.iter().filter(|v| !ax_vars.contains(v)).map(String::as_str).collect();
+    let hint = if loose.is_empty() { String::new() } else { format!(" No axiom mentions: {}. Check the names.", loose.join(", ")) };
 
     // Step 1: Global consistency check of axioms
     let (cons_status, _) = solve_sat(&ax_conj, &ax_vars);
@@ -259,7 +269,7 @@ pub fn verify_theory(spec: &TheorySpec) -> Result<TheoryResult, String> {
                     "THEOREM_REFUTED",
                     false,
                     format!(
-                        "Axioms are consistent, but {}/{} goals FAILED with exact counterexamples.",
+                        "Axioms are consistent, but {}/{} goals FAILED with exact counterexamples.{hint}",
                         total_goals - proved_count,
                         total_goals
                     ),
