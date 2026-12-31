@@ -281,9 +281,11 @@ pub fn verify_theory(spec: &TheorySpec) -> Result<TheoryResult, String> {
                 (
                     "THEORY_VERIFIED",
                     true,
-                    format!(
-                        "Theory CONSISTENT and 100% VERIFIED ({proved_count}/{total_goals} lemmas/theorems proved; {red_note})."
-                    ),
+                    if total_goals == 0 {
+                        format!("Axioms are CONSISTENT; no lemma or theorem was given to prove ({red_note}).")
+                    } else {
+                        format!("Theory CONSISTENT and 100% VERIFIED ({proved_count}/{total_goals} lemmas/theorems proved; {red_note}).")
+                    },
                 )
             };
 

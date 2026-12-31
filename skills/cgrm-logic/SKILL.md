@@ -22,4 +22,5 @@ Use `cgrm-logic` to offload formal reasoning, boolean refactor verification, con
 
 - Operators, tightest first, as in code: `!`, then `==` and `!=`, then `^`, `&&`, `||`, `->`, `<->`.
 - In `deduce`, write names in lower case (`ana`), variables as `X`, `Y`, and `?` for what the query looks for.
+- Read `status` first: `yes`, `no`, `contradictory` (the premises clash or no input fits, so nothing follows) or `undecided` (a limit was reached).
 - `UNKNOWN (TIMEOUT)`, `UNKNOWN_SPACE_EXCEEDED` and `UNKNOWN_LOOP_LIMIT` mean that nothing was proved either way. Do not report them as true or false.
